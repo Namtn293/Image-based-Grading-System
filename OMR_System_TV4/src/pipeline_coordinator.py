@@ -37,9 +37,27 @@ except ImportError:
 
 
 def _detect_sheet_corners_cv(image: np.ndarray) -> np.ndarray:
-    """Baseline corner detection using OpenCV."""
+    """Baseline sheet boundary corner detection using OpenCV."""
     h, w = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
+
+    # 1. Check if the image has a dark desk/background surrounding the sheet
+    corner_pixels = [gray[0, 0], gray[0, w - 1], gray[h - 1, 0], gray[h - 1, w - 1]]
+    if np.mean(corner_pixels) < 120:
+        _, thresh = cv2.threshold(gray, 100, 255, cv2.THRESH_BINARY)
+        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            c = max(contours, key=cv2.contourArea)
+            peri = cv2.arcLength(c, True)
+            approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+            if len(approx) == 4 and cv2.contourArea(c) > 0.25 * (w * h):
+                pts = approx.reshape(4, 2).astype(np.float32)
+                y_sorted = pts[np.argsort(pts[:, 1])]
+                tl, tr = y_sorted[:2][np.argsort(y_sorted[:2, 0])]
+                bl, br = y_sorted[2:][np.argsort(y_sorted[2:, 0])]
+                return np.array([tl, tr, br, bl], dtype=np.float32)
+
+    # 2. General edge-based quad detection on desk
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
     edged = cv2.Canny(blurred, 30, 120)
     contours, _ = cv2.findContours(edged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -52,7 +70,18 @@ def _detect_sheet_corners_cv(image: np.ndarray) -> np.ndarray:
                 y_sorted = pts[np.argsort(pts[:, 1])]
                 tl, tr = y_sorted[:2][np.argsort(y_sorted[:2, 0])]
                 bl, br = y_sorted[2:][np.argsort(y_sorted[2:, 0])]
+
+                # Distinguish outer sheet boundary from inner fiducial border of an already flat sheet
+                x_min, y_min = np.min(pts, axis=0)
+                x_max, y_max = np.max(pts, axis=0)
+                if (x_min > 0.02 * w and x_min < 0.08 * w and
+                    y_min > 0.03 * h and y_min < 0.10 * h and
+                    x_max > 0.92 * w and y_max > 0.90 * h):
+                    # Detected contour is the inner fiducial border; the sheet is already the full image
+                    return np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+
                 return np.array([tl, tr, br, bl], dtype=np.float32)
+
     return np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
 
 
@@ -160,10 +189,10 @@ class OMRPipeline:
             img_work = img_work[:, :, :3]
 
         cur_h, cur_w = img_work.shape[:2]
-        if cur_h > 1050:
+        if cur_h > 1250:
             scale = 1000.0 / float(cur_h)
             new_w = int(round(cur_w * scale))
-            img_work = cv2.resize(img_work, (new_w, 1000), interpolation=cv2.INTER_AREA)
+            img_work = cv2.resize(img_work, (new_w, 1000), interpolation=cv2.INTER_LINEAR)
 
         # --- Stage 1: Preprocessing (Grayscale & Impulse Noise Removal) ---
         t0 = time.perf_counter()

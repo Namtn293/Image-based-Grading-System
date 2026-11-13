@@ -29,6 +29,7 @@ from src.tv4_enhancement_eval import (
     run_ablation_study,
     OMRGrader
 )
+from src.pipeline_coordinator import OMRPipeline
 
 
 class TestTV4Algorithms(unittest.TestCase):
@@ -284,6 +285,36 @@ class TestTV4Algorithms(unittest.TestCase):
         bm_mf = benchmark_median_filter(img_hw1, kernel_size=3, iterations=1)
         self.assertIn("mse", bm_mf)
         self.assertEqual(bm_mf["amplify"], 10.0)
+
+    def test_pipeline_e2e_scenarios(self):
+        """Verify end-to-end OMR pipeline correctly grades the 5 realistic test scenarios."""
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        key_path = os.path.join(base_dir, "data", "answer_key.csv")
+        samples_dir = os.path.join(base_dir, "data", "samples")
+        pipeline = OMRPipeline(key_path)
+
+        expected_scores = {
+            "01_B21DCCN001_Chuan.png": 8.5,
+            "02_B21DCCN002_Nghieng_BanToi.png": 9.0,
+            "03_B21DCCN003_ThieuSang_NhieuHat.png": 8.0,
+            "04_B21DCCN004_ToSaiQuyChe_TayXoa.png": 7.5,
+            "05_B21DCCN005_BongDo_ChieuSangKhongDeu.png": 9.5
+        }
+
+        for filename, expected_score in expected_scores.items():
+            fpath = os.path.join(samples_dir, filename)
+            if not os.path.exists(fpath):
+                continue
+            img = cv2.imread(fpath)
+            res = pipeline.process_sheet(img, filename[:10], use_scratch_mode=True, apply_enhancement=True)
+            gr = res["grading_result"]
+            self.assertEqual(
+                gr["score_10"], expected_score,
+                f"Mismatch for {filename}: got {gr['score_10']}, expected {expected_score}"
+            )
+            self.assertIn("annotated_image", res)
+            self.assertEqual(res["annotated_image"].shape[:2], (1000, 800))
+            self.assertIn("total_pipeline_ms", res["latencies"])
 
 
 if __name__ == "__main__":
