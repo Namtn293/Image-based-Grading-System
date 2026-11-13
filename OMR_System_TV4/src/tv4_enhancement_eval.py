@@ -415,15 +415,32 @@ def calculate_mark_accuracy(
 
 
 def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
-    """Run comprehensive quantitative unit benchmarks across TV1, TV2, TV3, and TV4 (Section 6.1)."""
-    from .tv1_preprocessing import rgb_to_gray_scratch, gaussian_blur_scratch, canny_edge_scratch
-    from .tv2_perspective import warp_perspective_sheet
-    from .tv3_segmentation import (
-        otsu_threshold_scratch,
-        adaptive_mean_threshold_scratch,
-        morphology_open_scratch,
-        morphology_close_scratch,
-    )
+    """Run comprehensive quantitative unit benchmarks across TV4 algorithms (and TV1-TV3 if present)."""
+    has_tv1 = False
+    try:
+        from .tv1_preprocessing import rgb_to_gray_scratch, gaussian_blur_scratch, canny_edge_scratch
+        has_tv1 = True
+    except ImportError:
+        pass
+
+    has_tv2 = False
+    try:
+        from .tv2_perspective import warp_perspective_sheet
+        has_tv2 = True
+    except ImportError:
+        pass
+
+    has_tv3 = False
+    try:
+        from .tv3_segmentation import (
+            otsu_threshold_scratch,
+            adaptive_mean_threshold_scratch,
+            morphology_open_scratch,
+            morphology_close_scratch,
+        )
+        has_tv3 = True
+    except ImportError:
+        pass
 
     if image.ndim == 3 and image.shape[2] == 1:
         gray = image[:, :, 0]
@@ -433,20 +450,39 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         gray = image
     results: List[Dict[str, Any]] = []
 
-    # 1. TV1: RGB to Grayscale
-    if image.ndim == 3 and image.shape[2] >= 3:
-        rgb = image[:, :, :3][:, :, ::-1]
+    # 1-3. TV1 Benchmarks (if TV1 module present)
+    if has_tv1:
+        if image.ndim == 3 and image.shape[2] >= 3:
+            rgb = image[:, :, :3][:, :, ::-1]
+            t0 = time.perf_counter()
+            g_sc = rgb_to_gray_scratch(rgb)
+            t_sc = (time.perf_counter() - t0) * 1000.0
+            t0 = time.perf_counter()
+            g_cv = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            t_cv = (time.perf_counter() - t0) * 1000.0
+            results.append({
+                "module": "TV1",
+                "algorithm": "RGB to Grayscale",
+                "mse": round(calculate_mse(g_sc, g_cv), 4),
+                "psnr_db": round(calculate_psnr(g_sc, g_cv), 2),
+                "iou": None,
+                "dice": None,
+                "delta_t": None,
+                "time_scratch_ms": round(t_sc, 3),
+                "time_opencv_ms": round(t_cv, 3),
+            })
+
         t0 = time.perf_counter()
-        g_sc = rgb_to_gray_scratch(rgb)
+        b_sc = gaussian_blur_scratch(gray, kernel_size=5, sigma=1.4)
         t_sc = (time.perf_counter() - t0) * 1000.0
         t0 = time.perf_counter()
-        g_cv = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        b_cv = cv2.GaussianBlur(gray, (5, 5), 1.4, borderType=cv2.BORDER_REFLECT_101)
         t_cv = (time.perf_counter() - t0) * 1000.0
         results.append({
             "module": "TV1",
-            "algorithm": "RGB to Grayscale",
-            "mse": round(calculate_mse(g_sc, g_cv), 4),
-            "psnr_db": round(calculate_psnr(g_sc, g_cv), 2),
+            "algorithm": "Gaussian Blur (5x5)",
+            "mse": round(calculate_mse(b_sc, b_cv), 4),
+            "psnr_db": round(calculate_psnr(b_sc, b_cv), 2),
             "iou": None,
             "dice": None,
             "delta_t": None,
@@ -454,137 +490,117 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
             "time_opencv_ms": round(t_cv, 3),
         })
 
-    # 2. TV1: Gaussian Blur 5x5 (sigma=1.4)
-    t0 = time.perf_counter()
-    b_sc = gaussian_blur_scratch(gray, kernel_size=5, sigma=1.4)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    b_cv = cv2.GaussianBlur(gray, (5, 5), 1.4, borderType=cv2.BORDER_REFLECT_101)
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    results.append({
-        "module": "TV1",
-        "algorithm": "Gaussian Blur (5x5)",
-        "mse": round(calculate_mse(b_sc, b_cv), 4),
-        "psnr_db": round(calculate_psnr(b_sc, b_cv), 2),
-        "iou": None,
-        "dice": None,
-        "delta_t": None,
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
+        t0 = time.perf_counter()
+        e_sc = canny_edge_scratch(gray, 50.0, 150.0)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        e_cv = cv2.Canny(b_cv, 50, 150, L2gradient=True)
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        iou_e, dice_e = calculate_binary_iou_dice(e_sc, e_cv)
+        results.append({
+            "module": "TV1",
+            "algorithm": "Canny Edge Detection",
+            "mse": round(calculate_mse(e_sc, e_cv), 4),
+            "psnr_db": round(calculate_psnr(e_sc, e_cv), 2),
+            "iou": iou_e,
+            "dice": dice_e,
+            "delta_t": None,
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
 
-    # 3. TV1: Canny Edge Detector (50, 150) using equal Gaussian smoothing (5x5, sigma=1.4)
-    t0 = time.perf_counter()
-    e_sc = canny_edge_scratch(gray, 50.0, 150.0)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    e_cv = cv2.Canny(b_cv, 50, 150, L2gradient=True)
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    iou_e, dice_e = calculate_binary_iou_dice(e_sc, e_cv)
-    results.append({
-        "module": "TV1",
-        "algorithm": "Canny Edge Detection",
-        "mse": round(calculate_mse(e_sc, e_cv), 4),
-        "psnr_db": round(calculate_psnr(e_sc, e_cv), 2),
-        "iou": iou_e,
-        "dice": dice_e,
-        "delta_t": None,
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
+    # 4. TV2: Homography SVD & Bilinear Warp (if TV2 module present)
+    if has_tv2:
+        h, w = gray.shape
+        quad = np.array([
+            [0.02 * w, 0.02 * h],
+            [0.97 * w, 0.01 * h],
+            [0.98 * w, 0.98 * h],
+            [0.01 * w, 0.97 * h],
+        ], dtype=np.float32)
+        t0 = time.perf_counter()
+        w_sc = warp_perspective_sheet(gray, quad, 800, 1000, use_scratch=True)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        w_cv = warp_perspective_sheet(gray, quad, 800, 1000, use_scratch=False)
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        results.append({
+            "module": "TV2",
+            "algorithm": "SVD Homography + Bilinear Warp",
+            "mse": round(calculate_mse(w_sc, w_cv), 4),
+            "psnr_db": round(calculate_psnr(w_sc, w_cv), 2),
+            "iou": None,
+            "dice": None,
+            "delta_t": None,
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
 
-    # 4. TV2: Homography SVD & Bilinear Warp
-    h, w = gray.shape
-    quad = np.array([
-        [0.02 * w, 0.02 * h],
-        [0.97 * w, 0.01 * h],
-        [0.98 * w, 0.98 * h],
-        [0.01 * w, 0.97 * h],
-    ], dtype=np.float32)
-    t0 = time.perf_counter()
-    w_sc = warp_perspective_sheet(gray, quad, 800, 1000, use_scratch=True)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    w_cv = warp_perspective_sheet(gray, quad, 800, 1000, use_scratch=False)
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    results.append({
-        "module": "TV2",
-        "algorithm": "SVD Homography + Bilinear Warp",
-        "mse": round(calculate_mse(w_sc, w_cv), 4),
-        "psnr_db": round(calculate_psnr(w_sc, w_cv), 2),
-        "iou": None,
-        "dice": None,
-        "delta_t": None,
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
+    # 5-7. TV3 Benchmarks (if TV3 module present)
+    if has_tv3:
+        t0 = time.perf_counter()
+        t_val_sc, otsu_sc = otsu_threshold_scratch(gray)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        t_val_cv, otsu_cv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        iou_o, dice_o = calculate_binary_iou_dice(otsu_sc, otsu_cv)
+        results.append({
+            "module": "TV3",
+            "algorithm": "Otsu Global Thresholding",
+            "mse": round(calculate_mse(otsu_sc, otsu_cv), 4),
+            "psnr_db": round(calculate_psnr(otsu_sc, otsu_cv), 2),
+            "iou": iou_o,
+            "dice": dice_o,
+            "delta_t": calculate_otsu_delta_t(t_val_sc, t_val_cv),
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
 
-    # 5. TV3: Otsu Thresholding
-    t0 = time.perf_counter()
-    t_val_sc, otsu_sc = otsu_threshold_scratch(gray)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    t_val_cv, otsu_cv = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    iou_o, dice_o = calculate_binary_iou_dice(otsu_sc, otsu_cv)
-    results.append({
-        "module": "TV3",
-        "algorithm": "Otsu Global Thresholding",
-        "mse": round(calculate_mse(otsu_sc, otsu_cv), 4),
-        "psnr_db": round(calculate_psnr(otsu_sc, otsu_cv), 2),
-        "iou": iou_o,
-        "dice": dice_o,
-        "delta_t": calculate_otsu_delta_t(t_val_sc, t_val_cv),
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
+        t0 = time.perf_counter()
+        adap_sc = adaptive_mean_threshold_scratch(gray, block_size=51, c_offset=42.0)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        adap_cv = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
+        )
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        iou_a, dice_a = calculate_binary_iou_dice(adap_sc, adap_cv)
+        results.append({
+            "module": "TV3",
+            "algorithm": "Adaptive Mean Thresholding",
+            "mse": round(calculate_mse(adap_sc, adap_cv), 4),
+            "psnr_db": round(calculate_psnr(adap_sc, adap_cv), 2),
+            "iou": iou_a,
+            "dice": dice_a,
+            "delta_t": None,
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
 
-    # 6. TV3: Adaptive Mean Thresholding
-    t0 = time.perf_counter()
-    adap_sc = adaptive_mean_threshold_scratch(gray, block_size=51, c_offset=42.0)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    adap_cv = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
-    )
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    iou_a, dice_a = calculate_binary_iou_dice(adap_sc, adap_cv)
-    results.append({
-        "module": "TV3",
-        "algorithm": "Adaptive Mean Thresholding",
-        "mse": round(calculate_mse(adap_sc, adap_cv), 4),
-        "psnr_db": round(calculate_psnr(adap_sc, adap_cv), 2),
-        "iou": iou_a,
-        "dice": dice_a,
-        "delta_t": None,
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
+        kernel3 = np.ones((3, 3), dtype=np.uint8)
+        t0 = time.perf_counter()
+        open_sc = morphology_open_scratch(adap_sc, kernel_size=3)
+        close_sc = morphology_close_scratch(open_sc, kernel_size=3)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        open_cv = cv2.morphologyEx(adap_cv, cv2.MORPH_OPEN, kernel3)
+        close_cv = cv2.morphologyEx(open_cv, cv2.MORPH_CLOSE, kernel3)
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        iou_m, dice_m = calculate_binary_iou_dice(close_sc, close_cv)
+        results.append({
+            "module": "TV3",
+            "algorithm": "Morphological Open + Close (3x3)",
+            "mse": round(calculate_mse(close_sc, close_cv), 4),
+            "psnr_db": round(calculate_psnr(close_sc, close_cv), 2),
+            "iou": iou_m,
+            "dice": dice_m,
+            "delta_t": None,
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
 
-    # 7. TV3: Morphological Opening & Closing (3x3)
-    kernel3 = np.ones((3, 3), dtype=np.uint8)
-    t0 = time.perf_counter()
-    open_sc = morphology_open_scratch(adap_sc, kernel_size=3)
-    close_sc = morphology_close_scratch(open_sc, kernel_size=3)
-    t_sc = (time.perf_counter() - t0) * 1000.0
-    t0 = time.perf_counter()
-    open_cv = cv2.morphologyEx(adap_cv, cv2.MORPH_OPEN, kernel3)
-    close_cv = cv2.morphologyEx(open_cv, cv2.MORPH_CLOSE, kernel3)
-    t_cv = (time.perf_counter() - t0) * 1000.0
-    iou_m, dice_m = calculate_binary_iou_dice(close_sc, close_cv)
-    results.append({
-        "module": "TV3",
-        "algorithm": "Morphological Open + Close (3x3)",
-        "mse": round(calculate_mse(close_sc, close_cv), 4),
-        "psnr_db": round(calculate_psnr(close_sc, close_cv), 2),
-        "iou": iou_m,
-        "dice": dice_m,
-        "delta_t": None,
-        "time_scratch_ms": round(t_sc, 3),
-        "time_opencv_ms": round(t_cv, 3),
-    })
-
-    # 8. TV4: Histogram Equalization & Median Filter
+    # 8. TV4: Histogram Equalization & Median Filter (Always tested)
     bm_he = benchmark_hist_equalization(gray, iterations=3)
     results.append({
         "module": "TV4",
@@ -613,6 +629,46 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
     return results
 
 
+def _extract_bubble_answers_from_binary(
+    binary_img: np.ndarray,
+    total_questions: int = 20,
+    fill_threshold: float = 0.38
+) -> Tuple[Dict[int, str], Dict[int, Dict[str, float]]]:
+    """Helper for evaluating bubble fills on any binary image without external dependencies."""
+    h, w = binary_img.shape[:2]
+    questions_per_col = (total_questions + 1) // 2
+    start_y, end_y = int(h * 0.16), int(h * 0.89)
+    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
+    row_height = (end_y - start_y) / float(questions_per_col)
+    bubble_radius = int(min(w, h) * 0.018)
+    inner_radius = max(bubble_radius - 3, 4)
+    yy, xx = np.ogrid[-inner_radius:inner_radius + 1, -inner_radius:inner_radius + 1]
+    circle_mask = (xx ** 2 + yy ** 2) <= (inner_radius ** 2)
+    mask_area = float(np.sum(circle_mask))
+
+    ans_dict: Dict[int, str] = {}
+    ratios_dict: Dict[int, Dict[str, float]] = {}
+    for q in range(1, total_questions + 1):
+        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
+        base_x = col1_x if q <= questions_per_col else col2_x
+        center_y = int(start_y + (row_idx + 0.5) * row_height)
+        q_rat: Dict[str, float] = {}
+        for opt_idx, opt in enumerate(["A", "B", "C", "D"]):
+            center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
+            y1, y2 = center_y - inner_radius, center_y + inner_radius + 1
+            x1, x2 = center_x - inner_radius, center_x + inner_radius + 1
+            if y1 >= 0 and y2 <= h and x1 >= 0 and x2 <= w:
+                roi = binary_img[y1:y2, x1:x2]
+                ratio = float(np.sum((roi == 255) & circle_mask)) / mask_area
+            else:
+                ratio = 0.0
+            q_rat[opt] = round(ratio, 4)
+        ratios_dict[q] = q_rat
+        cands = [opt for opt, r in q_rat.items() if r >= fill_threshold]
+        ans_dict[q] = "BLANK" if len(cands) == 0 else (cands[0] if len(cands) == 1 else "MULTIPLE")
+    return ans_dict, ratios_dict
+
+
 def run_ablation_study(
     warped_gray: np.ndarray,
     ground_truth_answers: Dict[int, Any],
@@ -622,11 +678,16 @@ def run_ablation_study(
     1. Compare Global Otsu vs Adaptive Mean Thresholding on the sheet.
     2. Survey fill_threshold tau_min in {0.25, 0.30, 0.35, 0.38, 0.45, 0.50}.
     """
-    from .tv3_segmentation import (
-        otsu_threshold_scratch,
-        morphology_open_scratch,
-        extract_bubble_answers,
-    )
+    has_tv3 = False
+    try:
+        from .tv3_segmentation import (
+            otsu_threshold_scratch,
+            morphology_open_scratch,
+            extract_bubble_answers,
+        )
+        has_tv3 = True
+    except ImportError:
+        pass
 
     if warped_gray.ndim == 3 and warped_gray.shape[2] == 1:
         warped_gray = warped_gray[:, :, 0]
@@ -638,50 +699,23 @@ def run_ablation_study(
 
     total_q = len(ground_truth_answers) if ground_truth_answers else 20
 
-    # Part A: Thresholding method comparison (Global Otsu vs Adaptive Mean at tau=0.38)
-    ans_adap, ratios_adap, _ = extract_bubble_answers(
-        warped_gray, total_questions=total_q, fill_threshold=0.38, use_scratch=True
-    )
+    if has_tv3:
+        ans_adap, ratios_adap, _ = extract_bubble_answers(
+            warped_gray, total_questions=total_q, fill_threshold=0.38, use_scratch=True
+        )
+        _, otsu_bin = otsu_threshold_scratch(warped_gray)
+        otsu_clean = morphology_open_scratch(otsu_bin, kernel_size=3)
+    else:
+        adap_bin = cv2.adaptiveThreshold(warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42)
+        kernel3 = np.ones((3, 3), np.uint8)
+        adap_clean = cv2.morphologyEx(adap_bin, cv2.MORPH_OPEN, kernel3)
+        ans_adap, ratios_adap = _extract_bubble_answers_from_binary(adap_clean, total_q, fill_threshold=0.38)
+
+        _, otsu_bin = cv2.threshold(warped_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        otsu_clean = cv2.morphologyEx(otsu_bin, cv2.MORPH_OPEN, kernel3)
+
     acc_adap = calculate_mark_accuracy(ans_adap, ground_truth_answers)
-
-    # Evaluate Global Otsu on the exact same bubble grid
-    _, otsu_bin = otsu_threshold_scratch(warped_gray)
-    otsu_clean = morphology_open_scratch(otsu_bin, kernel_size=3)
-    h, w = warped_gray.shape
-    questions_per_col = (total_q + 1) // 2
-    start_y, end_y = int(h * 0.16), int(h * 0.89)
-    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
-    row_height = (end_y - start_y) / float(questions_per_col)
-    bubble_radius = int(min(w, h) * 0.018)
-    inner_radius = max(bubble_radius - 3, 4)
-    yy, xx = np.ogrid[-inner_radius:inner_radius + 1, -inner_radius:inner_radius + 1]
-    circle_mask = (xx ** 2 + yy ** 2) <= (inner_radius ** 2)
-    mask_area = float(np.sum(circle_mask))
-
-    ans_otsu: Dict[int, str] = {}
-    for q in range(1, total_q + 1):
-        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
-        base_x = col1_x if q <= questions_per_col else col2_x
-        center_y = int(start_y + (row_idx + 0.5) * row_height)
-        cands = []
-        for opt_idx, opt in enumerate(["A", "B", "C", "D"]):
-            center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
-            y1 = center_y - inner_radius
-            y2 = center_y + inner_radius + 1
-            x1 = center_x - inner_radius
-            x2 = center_x + inner_radius + 1
-            if y1 >= 0 and y2 <= h and x1 >= 0 and x2 <= w:
-                roi = otsu_clean[y1:y2, x1:x2]
-                ratio = float(np.sum((roi == 255) & circle_mask)) / mask_area
-            else:
-                y1c, y2c = max(0, y1), min(h, y2)
-                x1c, x2c = max(0, x1), min(w, x2)
-                roi = otsu_clean[y1c:y2c, x1c:x2c]
-                ratio = float(np.sum(roi == 255)) / float(max(roi.size, 1))
-            if ratio >= 0.38:
-                cands.append(opt)
-        ans_otsu[q] = "BLANK" if len(cands) == 0 else (cands[0] if len(cands) == 1 else "MULTIPLE")
-
+    ans_otsu, _ = _extract_bubble_answers_from_binary(otsu_clean, total_q, fill_threshold=0.38)
     acc_otsu = calculate_mark_accuracy(ans_otsu, ground_truth_answers)
 
     # Part B: Survey fill_threshold tau_min

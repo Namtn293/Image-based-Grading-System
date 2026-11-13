@@ -29,9 +29,9 @@ Hệ thống được thiết kế theo mô hình xử lý ảnh nối tầng 4 
 
 ---
 
-## 📂 2. CẤU TRÚC THƯ MỤC DỰ ÁN
+## 📂 2. CẤU TRÚC THƯ MỤC DỰ ÁN (MODULE THÀNH VIÊN 4)
 ```
-OMR_System/
+OMR_System_TV4/
 ├── app.py                      # Giao diện Web Streamlit 4 Tab hoàn chỉnh
 ├── run_demo.py                 # Script CLI kiểm thử & in bảng số liệu benchmark
 ├── generate_samples.py         # Script sinh bộ dữ liệu mẫu (phiếu thi + ma trận CSV)
@@ -42,17 +42,13 @@ OMR_System/
 │   ├── answer_key.csv          # File đáp án chuẩn 20 câu hỏi
 │   ├── sample_matrix.csv       # File ma trận mức xám phục vụ nghiệm thu CSV
 │   └── samples/                # Bộ 5 ảnh phiếu thi trắc nghiệm mẫu (DS-01 .. DS-05)
-├── src/                        # Thư mục mã nguồn chính
+├── src/                        # Thư mục mã nguồn chính của Thành viên 4
 │   ├── __init__.py
-│   ├── tv1_preprocessing.py    # Module 1: Tiền xử lý (Canny, Sobel, Gaussian)
-│   ├── tv2_perspective.py      # Module 2: Nắn thẳng hình học (Homography, NCC Fiducial)
-│   ├── tv3_segmentation.py     # Module 3: Phân đoạn (Otsu, Adaptive Mean, Morphology)
-│   ├── tv4_enhancement_eval.py # Module 4: Tăng cường, Chấm điểm, Benchmark & Excel
+│   ├── tv4_enhancement_eval.py # Module 4: Tăng cường ảnh, Chấm điểm, Benchmark & Excel
 │   └── pipeline_coordinator.py # Luồng điều phối tích hợp toàn hệ thống
-└── tests/                      # Bộ kiểm thử tự động (Unit Test & Integration Test)
+└── tests/                      # Bộ kiểm thử tự động của Thành viên 4
     ├── __init__.py
-    ├── test_tv4_algorithms.py
-    └── test_pipeline_integration.py
+    └── test_tv4_algorithms.py  # 14 Unit Tests kiểm thử toàn bộ thuật toán TV4
 ```
 
 ---

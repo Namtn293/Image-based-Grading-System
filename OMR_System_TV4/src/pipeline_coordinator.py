@@ -8,18 +8,123 @@ Supports both 100% Scratch NumPy mode and OpenCV Baseline mode with detailed lat
 
 from __future__ import annotations
 import time
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 import numpy as np
 import cv2
 
-from .tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
-from .tv2_perspective import warp_perspective_sheet
-from .tv3_segmentation import extract_bubble_answers
 from .tv4_enhancement_eval import (
     histogram_equalization_scratch,
     median_filter_scratch,
     OMRGrader
 )
+
+# Optional dynamic imports (if teammates add their modules in the future)
+try:
+    from .tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
+except ImportError:
+    rgb_to_gray_scratch = None
+    detect_sheet_corners = None
+
+try:
+    from .tv2_perspective import warp_perspective_sheet
+except ImportError:
+    warp_perspective_sheet = None
+
+try:
+    from .tv3_segmentation import extract_bubble_answers
+except ImportError:
+    extract_bubble_answers = None
+
+
+def _detect_sheet_corners_cv(image: np.ndarray) -> np.ndarray:
+    """Baseline corner detection using OpenCV."""
+    h, w = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edged = cv2.Canny(blurred, 30, 120)
+    contours, _ = cv2.findContours(edged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        for c in sorted(contours, key=cv2.contourArea, reverse=True):
+            peri = cv2.arcLength(c, True)
+            approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+            if len(approx) == 4 and cv2.contourArea(c) > 0.25 * (w * h):
+                pts = approx.reshape(4, 2).astype(np.float32)
+                y_sorted = pts[np.argsort(pts[:, 1])]
+                tl, tr = y_sorted[:2][np.argsort(y_sorted[:2, 0])]
+                bl, br = y_sorted[2:][np.argsort(y_sorted[2:, 0])]
+                return np.array([tl, tr, br, bl], dtype=np.float32)
+    return np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+
+
+def _warp_perspective_cv(image: np.ndarray, corners: np.ndarray, target_width: int = 800, target_height: int = 1000) -> np.ndarray:
+    """Baseline perspective warping using OpenCV."""
+    pts = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+    y_sorted = pts[np.argsort(pts[:, 1])]
+    tl, tr = y_sorted[:2][np.argsort(y_sorted[:2, 0])]
+    bl, br = y_sorted[2:][np.argsort(y_sorted[2:, 0])]
+    rect = np.array([tl, tr, br, bl], dtype=np.float32)
+    dst = np.array([[0, 0], [target_width - 1, 0], [target_width - 1, target_height - 1], [0, target_height - 1]], dtype=np.float32)
+    matrix = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(image, matrix, (target_width, target_height))
+
+
+def _extract_bubble_answers_cv(
+    warped_gray: np.ndarray,
+    total_questions: int = 20,
+    fill_threshold: float = 0.38
+) -> Tuple[Dict[int, str], Dict[int, Dict[str, float]], np.ndarray]:
+    """Baseline bubble mark extraction using OpenCV."""
+    h, w = warped_gray.shape[:2]
+    binary_adaptive = cv2.adaptiveThreshold(
+        warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
+    )
+    kernel = np.ones((3, 3), np.uint8)
+    binary = cv2.morphologyEx(binary_adaptive, cv2.MORPH_OPEN, kernel)
+    vis_img = cv2.cvtColor(warped_gray, cv2.COLOR_GRAY2BGR)
+
+    options = ["A", "B", "C", "D"]
+    student_answers: Dict[int, str] = {}
+    fill_ratios_all: Dict[int, Dict[str, float]] = {}
+
+    questions_per_col = (total_questions + 1) // 2
+    start_y, end_y = int(h * 0.16), int(h * 0.89)
+    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
+    row_height = (end_y - start_y) / float(questions_per_col)
+    bubble_radius = int(min(w, h) * 0.018)
+    inner_radius = max(bubble_radius - 3, 4)
+
+    yy, xx = np.ogrid[-inner_radius:inner_radius + 1, -inner_radius:inner_radius + 1]
+    circle_mask = (xx ** 2 + yy ** 2) <= (inner_radius ** 2)
+    mask_area = float(np.sum(circle_mask))
+
+    for q in range(1, total_questions + 1):
+        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
+        base_x = col1_x if q <= questions_per_col else col2_x
+        center_y = int(start_y + (row_idx + 0.5) * row_height)
+        q_ratios: Dict[str, float] = {}
+
+        for opt_idx, opt in enumerate(options):
+            center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
+            y1, y2 = center_y - inner_radius, center_y + inner_radius + 1
+            x1, x2 = center_x - inner_radius, center_x + inner_radius + 1
+            if y1 >= 0 and y2 <= h and x1 >= 0 and x2 <= w:
+                roi = binary[y1:y2, x1:x2]
+                filled = float(np.sum((roi == 255) & circle_mask))
+                ratio = filled / mask_area
+            else:
+                ratio = 0.0
+            q_ratios[opt] = round(ratio, 4)
+
+        fill_ratios_all[q] = q_ratios
+        cands = [opt for opt, r in q_ratios.items() if r >= fill_threshold]
+        if len(cands) == 1:
+            student_answers[q] = cands[0]
+        elif len(cands) > 1:
+            student_answers[q] = "MULTIPLE"
+        else:
+            student_answers[q] = "BLANK"
+
+    return student_answers, fill_ratios_all, vis_img
 
 
 class OMRPipeline:
@@ -62,26 +167,27 @@ class OMRPipeline:
 
         # --- Stage 1: Preprocessing (Grayscale & Impulse Noise Removal) ---
         t0 = time.perf_counter()
-        if use_scratch_mode:
-            if img_work.ndim == 3:
-                # Pure NumPy BGR -> RGB channel reversal without calling cv2.cvtColor
-                gray = rgb_to_gray_scratch(img_work[:, :, :3][:, :, ::-1])
-            else:
-                gray = img_work.copy()
-            if apply_enhancement:
-                gray = median_filter_scratch(gray, kernel_size=3)
+        if use_scratch_mode and rgb_to_gray_scratch is not None:
+            gray = rgb_to_gray_scratch(img_work[:, :, :3][:, :, ::-1]) if img_work.ndim == 3 else img_work.copy()
         else:
             gray = cv2.cvtColor(img_work, cv2.COLOR_BGR2GRAY) if img_work.ndim == 3 else img_work.copy()
-            if apply_enhancement:
-                gray = cv2.medianBlur(gray, 3)
+
+        if apply_enhancement:
+            gray = median_filter_scratch(gray, kernel_size=3) if use_scratch_mode else cv2.medianBlur(gray, 3)
         latencies["stage1_preprocess_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # --- Stage 2: Perspective Detection, Warping & Low-Light Contrast Enhancement ---
         t0 = time.perf_counter()
-        corners = detect_sheet_corners(gray, use_scratch=use_scratch_mode)
-        warped_gray = warp_perspective_sheet(
-            gray, corners, target_width=800, target_height=1000, use_scratch=use_scratch_mode
-        )
+        if use_scratch_mode and detect_sheet_corners is not None:
+            corners = detect_sheet_corners(gray, use_scratch=True)
+        else:
+            corners = _detect_sheet_corners_cv(img_work)
+
+        if use_scratch_mode and warp_perspective_sheet is not None:
+            warped_gray = warp_perspective_sheet(gray, corners, target_width=800, target_height=1000, use_scratch=True)
+        else:
+            warped_gray = _warp_perspective_cv(gray, corners, target_width=800, target_height=1000)
+
         # Apply TV4 Histogram Equalization on rectified sheet when overall highlight is low-light
         # (use 95th percentile so uneven cast-shadow sheets with bright white regions aren't over-darkened)
         if apply_enhancement and float(np.percentile(warped_gray, 95)) < 185.0:
@@ -94,12 +200,19 @@ class OMRPipeline:
         # --- Stage 3: Mark Extraction ---
         t0 = time.perf_counter()
         total_q = len(self.grader.answer_key) if self.grader.answer_key else 20
-        answers, ratios, vis_warped = extract_bubble_answers(
-            warped_gray,
-            total_questions=total_q,
-            fill_threshold=fill_threshold,
-            use_scratch=use_scratch_mode
-        )
+        if use_scratch_mode and extract_bubble_answers is not None:
+            answers, ratios, vis_warped = extract_bubble_answers(
+                warped_gray,
+                total_questions=total_q,
+                fill_threshold=fill_threshold,
+                use_scratch=True
+            )
+        else:
+            answers, ratios, vis_warped = _extract_bubble_answers_cv(
+                warped_gray,
+                total_questions=total_q,
+                fill_threshold=fill_threshold
+            )
         latencies["stage3_segmentation_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
         # --- Stage 4: Grading & Final Color-Coded Annotation ---
