@@ -184,7 +184,10 @@ def _resolve_bubble_grid(
     if len(inner) >= 20:
         y_arr = np.array([b[1] for b in inner])
         y_p5, y_p95 = np.percentile(y_arr, 5), np.percentile(y_arr, 95)
-        est_row_height = (y_p95 - y_p5) / float(questions_per_col - 1)
+        if questions_per_col > 1:
+            est_row_height = (y_p95 - y_p5) / float(questions_per_col - 1)
+        else:
+            est_row_height = def_row_height
         est_start_y = y_p5 - 0.5 * est_row_height
 
         # Calculate horizontal step between adjacent bubbles in same row
@@ -202,8 +205,14 @@ def _resolve_bubble_grid(
         right_xs = [b[0] for b in inner if b[0] >= mid_x]
 
         if len(left_xs) >= 8 and len(right_xs) >= 8:
-            est_col1_x = float(np.percentile(left_xs, 3)) - est_dx
-            est_col2_x = float(np.percentile(right_xs, 3)) - est_dx
+            c1 = float(np.percentile(left_xs, 3)) - est_dx
+            c2 = float(np.percentile(right_xs, 3)) - est_dx
+            if 0.01 * w <= c1 <= 0.40 * w and 0.45 * w <= c2 <= 0.85 * w:
+                est_col1_x = c1
+                est_col2_x = c2
+            else:
+                est_col1_x = float(def_col1_x)
+                est_col2_x = float(def_col2_x)
         else:
             est_col1_x = float(def_col1_x)
             est_col2_x = float(def_col2_x)

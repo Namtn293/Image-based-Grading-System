@@ -1084,13 +1084,13 @@ class OMRGrader:
         for stt, r in enumerate(batch_results, start=1):
             row_data = [
                 stt,
-                r["student_id"],
-                r["score_10"],
-                r["correct_count"],
-                r["incorrect_count"],
-                r["blank_count"],
-                r["multiple_count"],
-                r["total_questions"]
+                r.get("student_id", f"SV{stt:03d}"),
+                r.get("score_10", 0.0),
+                r.get("correct_count", 0),
+                r.get("incorrect_count", 0),
+                r.get("blank_count", 0),
+                r.get("multiple_count", 0),
+                r.get("total_questions", len(r.get("details", [])))
             ]
             det_dict = {d["question"]: d for d in r["details"]}
             for qk in q_keys:
@@ -1115,13 +1115,13 @@ class OMRGrader:
                         c.fill = fill_warn
 
         if batch_results:
-            scores = [r["score_10"] for r in batch_results]
+            scores = [r.get("score_10", 0.0) for r in batch_results]
             avg_score = round(float(np.mean(scores)), 2)
-            avg_correct = round(float(np.mean([r["correct_count"] for r in batch_results])), 1)
-            avg_incorrect = round(float(np.mean([r["incorrect_count"] for r in batch_results])), 1)
-            avg_blank = round(float(np.mean([r["blank_count"] for r in batch_results])), 1)
-            avg_multiple = round(float(np.mean([r["multiple_count"] for r in batch_results])), 1)
-            tot_q = batch_results[0]["total_questions"]
+            avg_correct = round(float(np.mean([r.get("correct_count", 0) for r in batch_results])), 1)
+            avg_incorrect = round(float(np.mean([r.get("incorrect_count", 0) for r in batch_results])), 1)
+            avg_blank = round(float(np.mean([r.get("blank_count", 0) for r in batch_results])), 1)
+            avg_multiple = round(float(np.mean([r.get("multiple_count", 0) for r in batch_results])), 1)
+            tot_q = batch_results[0].get("total_questions", len(q_keys))
 
             summary_row1 = [
                 "TB", f"Điểm Trung Bình ({len(batch_results)} SV)", avg_score,
