@@ -417,10 +417,29 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
     """Run comprehensive quantitative unit benchmarks across TV4 algorithms (and TV1-TV3 if present)."""
     has_tv1 = False
     try:
-        from .tv1_preprocessing import rgb_to_gray_scratch, gaussian_blur_scratch, canny_edge_scratch
+        from .tv1_preprocessing import (
+            rgb_to_gray_scratch,
+            gaussian_blur_scratch,
+            canny_edge_scratch,
+            detect_sheet_corners
+        )
         has_tv1 = True
     except ImportError:
-        pass
+        try:
+            import sys
+            from pathlib import Path
+            tv1_dir = str(Path(__file__).resolve().parent.parent.parent / "OMR_System_TV1" / "src")
+            if tv1_dir not in sys.path:
+                sys.path.insert(0, tv1_dir)
+            from tv1_preprocessing import (
+                rgb_to_gray_scratch,
+                gaussian_blur_scratch,
+                canny_edge_scratch,
+                detect_sheet_corners
+            )
+            has_tv1 = True
+        except ImportError:
+            pass
 
     has_tv2 = False
     try:
@@ -466,16 +485,18 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
     # 1-3. TV1 Benchmarks (if TV1 module present)
     if has_tv1:
         if image.ndim == 3 and image.shape[2] >= 3:
-            rgb = image[:, :, :3][:, :, ::-1]
             t0 = time.perf_counter()
-            g_sc = rgb_to_gray_scratch(rgb)
+            try:
+                g_sc = rgb_to_gray_scratch(image, is_bgr=True)
+            except TypeError:
+                g_sc = rgb_to_gray_scratch(image[:, :, :3][:, :, ::-1])
             t_sc = (time.perf_counter() - t0) * 1000.0
             t0 = time.perf_counter()
             g_cv = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             t_cv = (time.perf_counter() - t0) * 1000.0
             results.append({
                 "module": "TV1",
-                "algorithm": "RGB to Grayscale",
+                "algorithm": "RGB to Grayscale (BT.601)",
                 "mse": round(calculate_mse(g_sc, g_cv), 4),
                 "psnr_db": round(calculate_psnr(g_sc, g_cv), 2),
                 "iou": None,
@@ -493,7 +514,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         results.append({
             "module": "TV1",
-            "algorithm": "Gaussian Blur (5x5)",
+            "algorithm": "Gaussian Blur 2D (5x5)",
             "mse": round(calculate_mse(b_sc, b_cv), 4),
             "psnr_db": round(calculate_psnr(b_sc, b_cv), 2),
             "iou": None,
@@ -518,6 +539,25 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
             "iou": iou_e,
             "dice": dice_e,
             "delta_t": None,
+            "time_scratch_ms": round(t_sc, 3),
+            "time_opencv_ms": round(t_cv, 3),
+        })
+
+        t0 = time.perf_counter()
+        c_sc = detect_sheet_corners(gray, use_scratch=True)
+        t_sc = (time.perf_counter() - t0) * 1000.0
+        t0 = time.perf_counter()
+        c_cv = detect_sheet_corners(gray, use_scratch=False)
+        t_cv = (time.perf_counter() - t0) * 1000.0
+        c_err = calculate_corner_error(c_sc, c_cv)
+        results.append({
+            "module": "TV1",
+            "algorithm": "Hough & Quad Corner Detection",
+            "mse": round(calculate_mse(c_sc, c_cv), 4),
+            "psnr_db": round(calculate_psnr(c_sc, c_cv), 2),
+            "iou": None,
+            "dice": None,
+            "delta_t": c_err,
             "time_scratch_ms": round(t_sc, 3),
             "time_opencv_ms": round(t_cv, 3),
         })

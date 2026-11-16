@@ -17,12 +17,20 @@ from .tv4_enhancement_eval import (
     OMRGrader
 )
 
-# Optional dynamic imports (if teammates add their modules in the future)
+# Optional dynamic imports (integrating TV1, TV2, and TV3 modules)
 try:
     from .tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
 except ImportError:
-    rgb_to_gray_scratch = None
-    detect_sheet_corners = None
+    try:
+        import sys
+        from pathlib import Path
+        tv1_dir = str(Path(__file__).resolve().parent.parent.parent / "OMR_System_TV1" / "src")
+        if tv1_dir not in sys.path:
+            sys.path.insert(0, tv1_dir)
+        from tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
+    except ImportError:
+        rgb_to_gray_scratch = None
+        detect_sheet_corners = None
 
 try:
     from .tv2_perspective import warp_perspective_sheet
@@ -221,7 +229,7 @@ class OMRPipeline:
         # --- Stage 1: Preprocessing (Grayscale & Impulse Noise Removal) ---
         t0 = time.perf_counter()
         if use_scratch_mode and rgb_to_gray_scratch is not None:
-            gray = rgb_to_gray_scratch(img_work[:, :, :3][:, :, ::-1]) if img_work.ndim == 3 else img_work.copy()
+            gray = rgb_to_gray_scratch(img_work, is_bgr=True) if img_work.ndim == 3 else img_work.copy()
         else:
             gray = cv2.cvtColor(img_work, cv2.COLOR_BGR2GRAY) if img_work.ndim == 3 else img_work.copy()
 
