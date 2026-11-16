@@ -129,10 +129,117 @@ def _warp_perspective_cv(image: np.ndarray, corners: np.ndarray, target_width: i
     return cv2.warpPerspective(image, matrix, (target_width, target_height))
 
 
+def _resolve_bubble_grid(
+    warped_gray: np.ndarray,
+    total_questions: int = 20
+) -> Tuple[Dict[int, Dict[str, Tuple[float, float]]], int]:
+    """Dynamically resolve bubble grid coordinates for any exam sheet.
+
+    If the sheet matches the standard PTIT template within tolerance, standard reference
+    coordinates are preserved for 100% mathematical consistency.
+    If the sheet is a cropped upload, phone photo, or non-standard scan, the grid parameters
+    (start_y, row_height, col1_x, col2_x, step_x) adaptively adjust to the true bubble marks.
+    """
+    h, w = warped_gray.shape[:2]
+    questions_per_col = (total_questions + 1) // 2
+
+    # Standard template baseline parameters
+    def_start_y = int(h * 0.16)
+    def_end_y = int(h * 0.89)
+    def_row_height = (def_end_y - def_start_y) / float(questions_per_col)
+    def_col1_x = int(w * 0.13)
+    def_col2_x = int(w * 0.57)
+    bubble_radius = int(min(w, h) * 0.018)
+    def_dx = bubble_radius * 2.8
+
+    # Extract bubble contour candidates via adaptive thresholding
+    thresh = cv2.adaptiveThreshold(
+        warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
+    )
+    cnts, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_area = int(np.pi * (bubble_radius * 0.5) ** 2)
+    max_area = int(np.pi * (bubble_radius * 2.2) ** 2)
+
+    bubbles = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if min_area <= area <= max_area:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            aspect = float(bw) / float(bh)
+            if 0.65 <= aspect <= 1.5:
+                peri = cv2.arcLength(c, True)
+                if 4 * np.pi * area / (peri * peri + 1e-5) > 0.35:
+                    bubbles.append((bx + bw / 2.0, by + bh / 2.0))
+
+    inner = [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
+
+    use_adaptive = False
+    start_y = float(def_start_y)
+    row_height = float(def_row_height)
+    col1_x = float(def_col1_x)
+    col2_x = float(def_col2_x)
+    dx = float(def_dx)
+
+    if len(inner) >= 20:
+        y_arr = np.array([b[1] for b in inner])
+        y_p5, y_p95 = np.percentile(y_arr, 5), np.percentile(y_arr, 95)
+        est_row_height = (y_p95 - y_p5) / float(questions_per_col - 1)
+        est_start_y = y_p5 - 0.5 * est_row_height
+
+        # Calculate horizontal step between adjacent bubbles in same row
+        dxs = []
+        for i in range(len(inner)):
+            for j in range(i + 1, min(i + 15, len(inner))):
+                if abs(inner[i][1] - inner[j][1]) < 15:
+                    dx_val = abs(inner[i][0] - inner[j][0])
+                    if 28 <= dx_val <= 65:
+                        dxs.append(dx_val)
+        est_dx = float(np.median(dxs)) if len(dxs) >= 8 else def_dx
+
+        mid_x = w * 0.5
+        left_xs = [b[0] for b in inner if b[0] < mid_x]
+        right_xs = [b[0] for b in inner if b[0] >= mid_x]
+
+        if len(left_xs) >= 8 and len(right_xs) >= 8:
+            est_col1_x = float(np.percentile(left_xs, 3)) - est_dx
+            est_col2_x = float(np.percentile(right_xs, 3)) - est_dx
+        else:
+            est_col1_x = float(def_col1_x)
+            est_col2_x = float(def_col2_x)
+
+        # Deviation check: if within 15px of standard template, stick to standard baseline
+        if abs(est_start_y - def_start_y) <= 15 and abs(est_row_height - def_row_height) <= 6:
+            use_adaptive = False
+        elif 0.05 * h <= est_row_height <= 0.15 * h and 0 <= est_start_y <= 0.35 * h:
+            use_adaptive = True
+            start_y = est_start_y
+            row_height = est_row_height
+            dx = est_dx
+            col1_x = est_col1_x
+            col2_x = est_col2_x
+
+    options = ["A", "B", "C", "D"]
+    grid: Dict[int, Dict[str, Tuple[float, float]]] = {}
+    for q in range(1, total_questions + 1):
+        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
+        base_x = col1_x if q <= questions_per_col else col2_x
+        cy = float(start_y + (row_idx + 0.5) * row_height)
+        q_dict: Dict[str, Tuple[float, float]] = {}
+        for opt_idx, opt in enumerate(options):
+            cx = float(base_x + (opt_idx + 1) * dx)
+            q_dict[opt] = (cx, cy)
+        grid[q] = q_dict
+
+    return grid, bubble_radius
+
+
 def _extract_bubble_answers_cv(
     warped_gray: np.ndarray,
     total_questions: int = 20,
-    fill_threshold: float = 0.38
+    fill_threshold: float = 0.38,
+    question_grid: Optional[Dict[int, Dict[str, Tuple[float, float]]]] = None,
+    bubble_radius: Optional[int] = None
 ) -> Tuple[Dict[int, str], Dict[int, Dict[str, float]], np.ndarray]:
     """Baseline bubble mark extraction using OpenCV."""
     h, w = warped_gray.shape[:2]
@@ -147,27 +254,24 @@ def _extract_bubble_answers_cv(
     student_answers: Dict[int, str] = {}
     fill_ratios_all: Dict[int, Dict[str, float]] = {}
 
-    questions_per_col = (total_questions + 1) // 2
-    start_y, end_y = int(h * 0.16), int(h * 0.89)
-    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
-    row_height = (end_y - start_y) / float(questions_per_col)
-    bubble_radius = int(min(w, h) * 0.018)
+    if bubble_radius is None:
+        bubble_radius = int(min(w, h) * 0.018)
     inner_radius = max(bubble_radius - 3, 4)
 
     yy, xx = np.ogrid[-inner_radius:inner_radius + 1, -inner_radius:inner_radius + 1]
     circle_mask = (xx ** 2 + yy ** 2) <= (inner_radius ** 2)
     mask_area = float(np.sum(circle_mask))
 
-    for q in range(1, total_questions + 1):
-        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
-        base_x = col1_x if q <= questions_per_col else col2_x
-        center_y = int(start_y + (row_idx + 0.5) * row_height)
-        q_ratios: Dict[str, float] = {}
+    if question_grid is None:
+        question_grid, _ = _resolve_bubble_grid(warped_gray, total_questions)
 
-        for opt_idx, opt in enumerate(options):
-            center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
-            y1, y2 = center_y - inner_radius, center_y + inner_radius + 1
-            x1, x2 = center_x - inner_radius, center_x + inner_radius + 1
+    for q in range(1, total_questions + 1):
+        q_ratios: Dict[str, float] = {}
+        for opt in options:
+            center_x, center_y = question_grid[q][opt]
+            cx, cy = int(round(center_x)), int(round(center_y))
+            y1, y2 = cy - inner_radius, cy + inner_radius + 1
+            x1, x2 = cx - inner_radius, cx + inner_radius + 1
             if y1 >= 0 and y2 <= h and x1 >= 0 and x2 <= w:
                 roi = binary[y1:y2, x1:x2]
                 filled = float(np.sum((roi == 255) & circle_mask))
@@ -265,67 +369,55 @@ class OMRPipeline:
         ratios = None
         vis_warped = None
 
-        if use_scratch_mode and extract_bubble_answers is not None:
+        # Dynamically resolve question bubble grid (adaptive to custom uploads or standard template)
+        grid, b_radius = _resolve_bubble_grid(warped_gray, total_q)
+
+        if use_scratch_mode:
+            # First try direct invocation of TV3's core segmentation pipeline with resolved grid
             try:
-                answers, ratios, vis_warped = extract_bubble_answers(
-                    warped_gray,
-                    total_questions=total_q,
-                    fill_threshold=fill_threshold,
-                    use_scratch=True
+                from tv3_segmentation import TV3PipelineConfig, TV3SegmentationPipeline
+                config_tv3 = TV3PipelineConfig(
+                    num_questions=total_q,
+                    tau_min=fill_threshold,
+                    delta_tau_min=0.15,
+                    bubble_radius=b_radius,
+                    threshold_method="adaptive"
                 )
-            except AttributeError:
-                # Defensive fallback: if TV3's outer function has attribute typo, call TV3's pipeline directly
-                try:
-                    from tv3_segmentation import TV3PipelineConfig, TV3SegmentationPipeline
-                    h, w = warped_gray.shape[:2]
-                    questions_per_col = (total_q + 1) // 2
-                    start_y, end_y = int(h * 0.16), int(h * 0.89)
-                    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
-                    row_height = (end_y - start_y) / float(questions_per_col)
-                    bubble_radius = int(min(w, h) * 0.018)
+                pipeline_tv3 = TV3SegmentationPipeline(config_tv3)
+                res_tv3 = pipeline_tv3.run(warped_gray, question_grid=grid, run_opencv_benchmark=False)
 
-                    options = ["A", "B", "C", "D"]
-                    custom_grid = {}
-                    for q in range(1, total_q + 1):
-                        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
-                        base_x = col1_x if q <= questions_per_col else col2_x
-                        center_y = float(start_y + (row_idx + 0.5) * row_height)
-                        q_grid = {}
-                        for opt_idx, opt in enumerate(options):
-                            center_x = float(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
-                            q_grid[opt] = (center_x, center_y)
-                        custom_grid[q] = q_grid
+                answers = {}
+                ratios = {}
+                for q_id, q_res in res_tv3.omr_result.questions.items():
+                    ratios[q_id] = {k: round(v, 4) for k, v in q_res.fill_ratios.items()}
+                    if q_res.status in ("VALID", "ERASED_VALID") and q_res.selected:
+                        answers[q_id] = q_res.selected
+                    elif q_res.status == "MULTIPLE_INVALID":
+                        answers[q_id] = "MULTIPLE"
+                    else:
+                        answers[q_id] = "BLANK"
 
-                    config_tv3 = TV3PipelineConfig(
-                        num_questions=total_q,
-                        tau_min=fill_threshold,
-                        delta_tau_min=0.15,
-                        bubble_radius=bubble_radius,
-                        threshold_method="adaptive"
-                    )
-                    pipeline_tv3 = TV3SegmentationPipeline(config_tv3)
-                    res_tv3 = pipeline_tv3.run(warped_gray, question_grid=custom_grid, run_opencv_benchmark=False)
-
-                    answers = {}
-                    ratios = {}
-                    for q_id, q_res in res_tv3.omr_result.questions.items():
-                        ratios[q_id] = {k: round(v, 4) for k, v in q_res.fill_ratios.items()}
-                        if q_res.status in ("VALID", "ERASED_VALID") and q_res.selected:
-                            answers[q_id] = q_res.selected
-                        elif q_res.status == "MULTIPLE_INVALID":
-                            answers[q_id] = "MULTIPLE"
-                        else:
-                            answers[q_id] = "BLANK"
-
-                    vis_warped = cv2.cvtColor(warped_gray, cv2.COLOR_GRAY2BGR) if warped_gray.ndim == 2 else warped_gray.copy()
-                except Exception:
-                    answers = None
+                vis_warped = cv2.cvtColor(warped_gray, cv2.COLOR_GRAY2BGR) if warped_gray.ndim == 2 else warped_gray.copy()
+            except Exception:
+                # Secondary try: module-level extract_bubble_answers
+                if extract_bubble_answers is not None:
+                    try:
+                        answers, ratios, vis_warped = extract_bubble_answers(
+                            warped_gray,
+                            total_questions=total_q,
+                            fill_threshold=fill_threshold,
+                            use_scratch=True
+                        )
+                    except Exception:
+                        answers = None
 
         if answers is None:
             answers, ratios, vis_warped = _extract_bubble_answers_cv(
                 warped_gray,
                 total_questions=total_q,
-                fill_threshold=fill_threshold
+                fill_threshold=fill_threshold,
+                question_grid=grid,
+                bubble_radius=b_radius
             )
         latencies["stage3_segmentation_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -333,7 +425,12 @@ class OMRPipeline:
         t0 = time.perf_counter()
         grading_result = self.grader.grade_student(student_id, answers)
         annotated_image = self._annotate_sheet_results(
-            vis_warped, grading_result, ratios, fill_threshold
+            vis_warped,
+            grading_result,
+            ratios,
+            fill_threshold,
+            question_grid=grid,
+            bubble_radius=b_radius
         )
         latencies["stage4_grading_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -355,20 +452,17 @@ class OMRPipeline:
         vis_image: np.ndarray,
         grading_result: Dict[str, Any],
         fill_ratios: Optional[Dict[int, Dict[str, float]]] = None,
-        fill_threshold: float = 0.38
+        fill_threshold: float = 0.38,
+        question_grid: Optional[Dict[int, Dict[str, Tuple[float, float]]]] = None,
+        bubble_radius: Optional[int] = None
     ) -> np.ndarray:
         """Draw color-coded circles (Green=Correct, Red=Wrong, Orange=Blank/Multiple) and score banners."""
         img = vis_image.copy()
         h, w = img.shape[:2]
         total_questions = grading_result["total_questions"]
-        questions_per_col = (total_questions + 1) // 2
 
-        start_y = int(h * 0.16)
-        end_y = int(h * 0.89)
-        col1_x = int(w * 0.13)
-        col2_x = int(w * 0.57)
-        row_height = (end_y - start_y) / float(questions_per_col)
-        bubble_radius = int(min(w, h) * 0.018)
+        if bubble_radius is None:
+            bubble_radius = int(min(w, h) * 0.018)
         options = ["A", "B", "C", "D"]
 
         # Color palette (BGR format for OpenCV)
@@ -376,56 +470,54 @@ class OMRPipeline:
         COLOR_WRONG = (30, 30, 230)       # Red
         COLOR_WARNING = (0, 150, 255)     # Orange / Amber
 
+        if question_grid is None:
+            gray_for_grid = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+            question_grid, _ = _resolve_bubble_grid(gray_for_grid, total_questions)
+
         for item in grading_result["details"]:
             q = item["question"]
             stu_ans = item["student_ans"]
             cor_ans = item["correct_ans"]
             status = item["status"]
 
-            if q <= questions_per_col:
-                row_idx = q - 1
-                base_x = col1_x
-            else:
-                row_idx = q - 1 - questions_per_col
-                base_x = col2_x
-
-            center_y = int(start_y + (row_idx + 0.5) * row_height)
-
-            for opt_idx, opt in enumerate(options):
-                center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
+            for opt in options:
+                center_x, center_y = question_grid[q][opt]
+                cx, cy = int(round(center_x)), int(round(center_y))
 
                 if status == "CORRECT" and opt == stu_ans:
-                    # Student answered correctly -> Bold Green Circle + checkmark badge
-                    cv2.circle(img, (center_x, center_y), bubble_radius + 3, COLOR_CORRECT, 3)
+                    # Student answered correctly -> Bold Green Circle
+                    cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_CORRECT, 3)
                 elif status == "INCORRECT":
                     if opt == stu_ans:
                         # Student's wrong choice -> Bold Red Circle
-                        cv2.circle(img, (center_x, center_y), bubble_radius + 3, COLOR_WRONG, 3)
+                        cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_WRONG, 3)
                     elif opt == cor_ans:
                         # Show true answer in Green Outline
-                        cv2.circle(img, (center_x, center_y), bubble_radius + 3, COLOR_CORRECT, 2)
+                        cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_CORRECT, 2)
                 elif status == "BLANK":
                     if opt == cor_ans:
                         # Highlight missed correct answer in Orange/Amber
-                        cv2.circle(img, (center_x, center_y), bubble_radius + 3, COLOR_WARNING, 2)
+                        cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_WARNING, 2)
                 elif status == "MULTIPLE":
                     q_rat = fill_ratios.get(q, {}) if fill_ratios else {}
                     if q_rat.get(opt, 0.0) >= fill_threshold:
                         # Highlight all multiple-filled bubbles in Orange/Amber
-                        cv2.circle(img, (center_x, center_y), bubble_radius + 3, COLOR_WARNING, 3)
+                        cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_WARNING, 3)
                     if opt == cor_ans:
-                        cv2.circle(img, (center_x, center_y), bubble_radius + 6, COLOR_CORRECT, 2)
+                        cv2.circle(img, (cx, cy), bubble_radius + 6, COLOR_CORRECT, 2)
 
             # Draw short status tag on the right side of the question row
-            last_x = int(base_x + 4 * (bubble_radius * 2.8) + 24)
+            d_x, d_y = question_grid[q]["D"]
+            last_x = int(round(d_x + bubble_radius * 1.5 + 8))
+            row_cy = int(round(d_y))
             if status == "CORRECT":
-                cv2.putText(img, "DUNG", (last_x, center_y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_CORRECT, 1)
+                cv2.putText(img, "DUNG", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_CORRECT, 1)
             elif status == "INCORRECT":
-                cv2.putText(img, f"SAI ({cor_ans})", (last_x, center_y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WRONG, 1)
+                cv2.putText(img, f"SAI ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WRONG, 1)
             elif status == "BLANK":
-                cv2.putText(img, f"TRONG ({cor_ans})", (last_x, center_y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
+                cv2.putText(img, f"TRONG ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
             elif status == "MULTIPLE":
-                cv2.putText(img, f"LOI >1 ({cor_ans})", (last_x, center_y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
+                cv2.putText(img, f"LOI >1 ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
 
         # Draw top banner (above fiducial border at y=62)
         cv2.rectangle(img, (0, 0), (w, 54), (30, 35, 45), -1)
