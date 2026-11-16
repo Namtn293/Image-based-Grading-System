@@ -11,11 +11,18 @@ from typing import Dict, Any, Optional, Tuple
 import numpy as np
 import cv2
 
-from .tv4_enhancement_eval import (
-    histogram_equalization_scratch,
-    median_filter_scratch,
-    OMRGrader
-)
+try:
+    from .tv4_enhancement_eval import (
+        histogram_equalization_scratch,
+        median_filter_scratch,
+        OMRGrader
+    )
+except (ImportError, ValueError):
+    from tv4_enhancement_eval import (
+        histogram_equalization_scratch,
+        median_filter_scratch,
+        OMRGrader
+    )
 
 # Optional dynamic imports (integrating TV1, TV2, and TV3 modules)
 try:
@@ -158,8 +165,8 @@ def _resolve_bubble_grid(
     )
     cnts, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
 
-    min_area = int(np.pi * (bubble_radius * 0.5) ** 2)
-    max_area = int(np.pi * (bubble_radius * 2.2) ** 2)
+    min_area = int(np.pi * (bubble_radius * 0.4) ** 2)
+    max_area = int(np.pi * (bubble_radius * 2.8) ** 2)
 
     bubbles = []
     for c in cnts:
@@ -169,19 +176,37 @@ def _resolve_bubble_grid(
             aspect = float(bw) / float(bh)
             if 0.65 <= aspect <= 1.5:
                 peri = cv2.arcLength(c, True)
-                if 4 * np.pi * area / (peri * peri + 1e-5) > 0.35:
+                if 4 * np.pi * area / (peri * peri + 1e-5) > 0.30:
                     bubbles.append((bx + bw / 2.0, by + bh / 2.0))
 
     inner = [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
 
-    use_adaptive = False
     start_y = float(def_start_y)
     row_height = float(def_row_height)
     col1_x = float(def_col1_x)
     col2_x = float(def_col2_x)
     dx = float(def_dx)
+    row_exact_ys = None
 
-    if len(inner) >= 20:
+    if len(inner) >= 16:
+        # Cluster bubble centers into distinct rows
+        cluster_tol = 18 if questions_per_col > 8 else 30
+        rows = []
+        for b in sorted(inner, key=lambda p: p[1]):
+            placed = False
+            for r in rows:
+                if abs(np.mean([p[1] for p in r]) - b[1]) < cluster_tol:
+                    r.append(b)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([b])
+
+        valid_rows = [r for r in rows if len(r) >= 4]
+        valid_rows.sort(key=lambda r: np.mean([p[1] for p in r]))
+        if len(valid_rows) == questions_per_col:
+            row_exact_ys = [float(np.mean([p[1] for p in r])) for r in valid_rows]
+
         y_arr = np.array([b[1] for b in inner])
         y_p5, y_p95 = np.percentile(y_arr, 5), np.percentile(y_arr, 95)
         if questions_per_col > 1:
@@ -194,9 +219,9 @@ def _resolve_bubble_grid(
         dxs = []
         for i in range(len(inner)):
             for j in range(i + 1, min(i + 15, len(inner))):
-                if abs(inner[i][1] - inner[j][1]) < 15:
+                if abs(inner[i][1] - inner[j][1]) < 18:
                     dx_val = abs(inner[i][0] - inner[j][0])
-                    if 28 <= dx_val <= 65:
+                    if 28 <= dx_val <= 75:
                         dxs.append(dx_val)
         est_dx = float(np.median(dxs)) if len(dxs) >= 8 else def_dx
 
@@ -205,9 +230,12 @@ def _resolve_bubble_grid(
         right_xs = [b[0] for b in inner if b[0] >= mid_x]
 
         if len(left_xs) >= 8 and len(right_xs) >= 8:
-            c1 = float(np.percentile(left_xs, 3)) - est_dx
-            c2 = float(np.percentile(right_xs, 3)) - est_dx
-            if 0.01 * w <= c1 <= 0.40 * w and 0.45 * w <= c2 <= 0.85 * w:
+            # Option D is the rightmost bubble of the 4 options (A, B, C, D) in each column.
+            d1 = float(np.percentile(left_xs, 97))
+            d2 = float(np.percentile(right_xs, 97))
+            c1 = d1 - 4.0 * est_dx
+            c2 = d2 - 4.0 * est_dx
+            if 0.01 * w <= c1 <= 0.40 * w and 0.35 * w <= c2 <= 0.85 * w:
                 est_col1_x = c1
                 est_col2_x = c2
             else:
@@ -217,23 +245,32 @@ def _resolve_bubble_grid(
             est_col1_x = float(def_col1_x)
             est_col2_x = float(def_col2_x)
 
-        # Deviation check: if within 15px of standard template, stick to standard baseline
-        if abs(est_start_y - def_start_y) <= 15 and abs(est_row_height - def_row_height) <= 6:
-            use_adaptive = False
-        elif 0.05 * h <= est_row_height <= 0.15 * h and 0 <= est_start_y <= 0.35 * h:
-            use_adaptive = True
+        # Deviation check: if within tolerance of standard 20-question template, preserve baseline
+        if total_questions == 20 and abs(est_start_y - def_start_y) <= 15 and abs(est_row_height - def_row_height) <= 6:
+            row_exact_ys = None
+            start_y = def_start_y
+            row_height = def_row_height
+            col1_x = def_col1_x
+            col2_x = def_col2_x
+            dx = def_dx
+        else:
             start_y = est_start_y
             row_height = est_row_height
             dx = est_dx
             col1_x = est_col1_x
             col2_x = est_col2_x
+            if est_dx > 45:
+                bubble_radius = int(round(est_dx * 0.35))
 
     options = ["A", "B", "C", "D"]
     grid: Dict[int, Dict[str, Tuple[float, float]]] = {}
     for q in range(1, total_questions + 1):
         row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
         base_x = col1_x if q <= questions_per_col else col2_x
-        cy = float(start_y + (row_idx + 0.5) * row_height)
+        if row_exact_ys is not None:
+            cy = row_exact_ys[row_idx]
+        else:
+            cy = float(start_y + (row_idx + 0.5) * row_height)
         q_dict: Dict[str, Tuple[float, float]] = {}
         for opt_idx, opt in enumerate(options):
             cx = float(base_x + (opt_idx + 1) * dx)
@@ -241,6 +278,59 @@ def _resolve_bubble_grid(
         grid[q] = q_dict
 
     return grid, bubble_radius
+
+
+def detect_sheet_questions(warped_gray: np.ndarray) -> int:
+    """Detects the approximate number of question bubbles/rows on the rectified exam sheet.
+
+    Returns estimated total questions (e.g. 10, 20, 30), or 0 if indeterminate.
+    Assumes standard 2-column layout (each question row contains options across both columns).
+    """
+    if warped_gray is None or warped_gray.size == 0:
+        return 0
+    h, w = warped_gray.shape[:2]
+    bubble_radius = int(min(w, h) * 0.018)
+    thresh = cv2.adaptiveThreshold(
+        warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
+    )
+    cnts, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_area = int(np.pi * (bubble_radius * 0.4) ** 2)
+    max_area = int(np.pi * (bubble_radius * 2.8) ** 2)
+    bubbles = []
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if min_area <= area <= max_area:
+            bx, by, bw, bh = cv2.boundingRect(c)
+            aspect = float(bw) / float(bh)
+            if 0.65 <= aspect <= 1.5:
+                peri = cv2.arcLength(c, True)
+                if 4 * np.pi * area / (peri * peri + 1e-5) > 0.30:
+                    bubbles.append((bx + bw / 2.0, by + bh / 2.0))
+
+    inner = [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
+    if len(inner) < 12:
+        return 0
+
+    # Cluster bubbles vertically into question rows
+    rows = []
+    for b in sorted(inner, key=lambda p: p[1]):
+        placed = False
+        for r in rows:
+            if abs(np.mean([p[1] for p in r]) - b[1]) < 22:
+                r.append(b)
+                placed = True
+                break
+        if not placed:
+            rows.append([b])
+
+    # Filter rows that correspond to question rows (have at least 5 bubbles and in question area)
+    q_rows = [r for r in rows if len(r) >= 5 and 0.10 * h <= np.mean([p[1] for p in r]) <= 0.92 * h]
+    num_rows = len(q_rows)
+    if num_rows == 0:
+        return 0
+
+    return num_rows * 2
 
 
 def _extract_bubble_answers_cv(
@@ -378,6 +468,16 @@ class OMRPipeline:
         ratios = None
         vis_warped = None
 
+        # Detect physical sheet question count and check structure mismatch
+        detected_q = detect_sheet_questions(warped_gray)
+        sheet_warning = None
+        if detected_q > 0 and abs(detected_q - total_q) >= 4:
+            sheet_warning = (
+                f"Cảnh báo cấu trúc: Phiếu bài thi thực tế có khoảng {detected_q} câu hỏi "
+                f"({detected_q // 2} hàng), nhưng file đáp án chuẩn đang cấu hình {total_q} câu. "
+                f"Có thể bạn đã nạp nhầm ảnh bài thi hoặc chọn sai file đáp án!"
+            )
+
         # Dynamically resolve question bubble grid (adaptive to custom uploads or standard template)
         grid, b_radius = _resolve_bubble_grid(warped_gray, total_q)
 
@@ -433,13 +533,19 @@ class OMRPipeline:
         # --- Stage 4: Grading & Final Color-Coded Annotation ---
         t0 = time.perf_counter()
         grading_result = self.grader.grade_student(student_id, answers)
+        if sheet_warning:
+            grading_result["warning"] = sheet_warning
+            grading_result["detected_sheet_questions"] = detected_q
+
         annotated_image = self._annotate_sheet_results(
             vis_warped,
             grading_result,
             ratios,
             fill_threshold,
             question_grid=grid,
-            bubble_radius=b_radius
+            bubble_radius=b_radius,
+            warning=sheet_warning,
+            detected_questions=detected_q
         )
         latencies["stage4_grading_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -453,7 +559,9 @@ class OMRPipeline:
             "warped_gray": warped_gray,
             "annotated_image": annotated_image,
             "fill_ratios": ratios,
-            "latencies": latencies
+            "latencies": latencies,
+            "detected_questions": detected_q,
+            "warning": sheet_warning
         }
 
     def _annotate_sheet_results(
@@ -463,7 +571,9 @@ class OMRPipeline:
         fill_ratios: Optional[Dict[int, Dict[str, float]]] = None,
         fill_threshold: float = 0.38,
         question_grid: Optional[Dict[int, Dict[str, Tuple[float, float]]]] = None,
-        bubble_radius: Optional[int] = None
+        bubble_radius: Optional[int] = None,
+        warning: Optional[str] = None,
+        detected_questions: Optional[int] = None
     ) -> np.ndarray:
         """Draw color-coded circles (Green=Correct, Red=Wrong, Orange=Blank/Multiple) and score banners."""
         img = vis_image.copy()
@@ -529,9 +639,15 @@ class OMRPipeline:
                 cv2.putText(img, f"LOI >1 ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
 
         # Draw top banner (above fiducial border at y=62)
-        cv2.rectangle(img, (0, 0), (w, 54), (30, 35, 45), -1)
-        score_text = f"MSV: {grading_result['student_id']} | DIEM: {grading_result['score_10']:.1f}/10.0 ({grading_result['correct_count']}/{total_questions})"
-        cv2.putText(img, score_text, (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (80, 255, 120), 2, cv2.LINE_AA)
+        if warning:
+            cv2.rectangle(img, (0, 0), (w, 54), (25, 35, 185), -1)
+            det_q = detected_questions if detected_questions is not None else grading_result.get("detected_sheet_questions", "?")
+            warn_header = f"CANH BAO: ANH ~{det_q} CAU != DAP AN {total_questions} CAU (LECH DE THI!)"
+            cv2.putText(img, warn_header, (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 235, 255), 2, cv2.LINE_AA)
+        else:
+            cv2.rectangle(img, (0, 0), (w, 54), (30, 35, 45), -1)
+            score_text = f"MSV: {grading_result['student_id']} | DIEM: {grading_result['score_10']:.1f}/10.0 ({grading_result['correct_count']}/{total_questions})"
+            cv2.putText(img, score_text, (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (80, 255, 120), 2, cv2.LINE_AA)
 
         # Draw bottom legend & counts banner (below fiducial border at y=942)
         cv2.rectangle(img, (0, h - 48), (w, h), (30, 35, 45), -1)

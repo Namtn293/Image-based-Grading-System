@@ -495,7 +495,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
             g_cv = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             t_cv = (time.perf_counter() - t0) * 1000.0
             results.append({
-                "module": "TV1",
+                "module": "Phân hệ 1 (Tiền xử lý)",
                 "algorithm": "RGB to Grayscale (BT.601)",
                 "mse": round(calculate_mse(g_sc, g_cv), 4),
                 "psnr_db": round(calculate_psnr(g_sc, g_cv), 2),
@@ -513,7 +513,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         b_cv = cv2.GaussianBlur(gray, (5, 5), 1.4, borderType=cv2.BORDER_REFLECT_101)
         t_cv = (time.perf_counter() - t0) * 1000.0
         results.append({
-            "module": "TV1",
+            "module": "Phân hệ 1 (Tiền xử lý)",
             "algorithm": "Gaussian Blur 2D (5x5)",
             "mse": round(calculate_mse(b_sc, b_cv), 4),
             "psnr_db": round(calculate_psnr(b_sc, b_cv), 2),
@@ -532,7 +532,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         iou_e, dice_e = calculate_binary_iou_dice(e_sc, e_cv)
         results.append({
-            "module": "TV1",
+            "module": "Phân hệ 1 (Tiền xử lý)",
             "algorithm": "Canny Edge Detection",
             "mse": round(calculate_mse(e_sc, e_cv), 4),
             "psnr_db": round(calculate_psnr(e_sc, e_cv), 2),
@@ -551,7 +551,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         c_err = calculate_corner_error(c_sc, c_cv)
         results.append({
-            "module": "TV1",
+            "module": "Phân hệ 1 (Tiền xử lý)",
             "algorithm": "Hough & Quad Corner Detection",
             "mse": round(calculate_mse(c_sc, c_cv), 4),
             "psnr_db": round(calculate_psnr(c_sc, c_cv), 2),
@@ -578,7 +578,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         w_cv = warp_perspective_sheet(gray, quad, 800, 1000, use_scratch=False)
         t_cv = (time.perf_counter() - t0) * 1000.0
         results.append({
-            "module": "TV2",
+            "module": "Phân hệ 2 (Hình học SVD)",
             "algorithm": "SVD Homography + Bilinear Warp",
             "mse": round(calculate_mse(w_sc, w_cv), 4),
             "psnr_db": round(calculate_psnr(w_sc, w_cv), 2),
@@ -599,7 +599,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         iou_o, dice_o = calculate_binary_iou_dice(otsu_sc, otsu_cv)
         results.append({
-            "module": "TV3",
+            "module": "Phân hệ 3 (Phân đoạn)",
             "algorithm": "Otsu Global Thresholding",
             "mse": round(calculate_mse(otsu_sc, otsu_cv), 4),
             "psnr_db": round(calculate_psnr(otsu_sc, otsu_cv), 2),
@@ -620,7 +620,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         iou_a, dice_a = calculate_binary_iou_dice(adap_sc, adap_cv)
         results.append({
-            "module": "TV3",
+            "module": "Phân hệ 3 (Phân đoạn)",
             "algorithm": "Adaptive Mean Thresholding",
             "mse": round(calculate_mse(adap_sc, adap_cv), 4),
             "psnr_db": round(calculate_psnr(adap_sc, adap_cv), 2),
@@ -642,7 +642,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
         t_cv = (time.perf_counter() - t0) * 1000.0
         iou_m, dice_m = calculate_binary_iou_dice(close_sc, close_cv)
         results.append({
-            "module": "TV3",
+            "module": "Phân hệ 3 (Phân đoạn)",
             "algorithm": "Morphological Open + Close (3x3)",
             "mse": round(calculate_mse(close_sc, close_cv), 4),
             "psnr_db": round(calculate_psnr(close_sc, close_cv), 2),
@@ -656,7 +656,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
     # 8. TV4: Histogram Equalization & Median Filter (Always tested)
     bm_he = benchmark_hist_equalization(gray, iterations=3)
     results.append({
-        "module": "TV4",
+        "module": "Phân hệ 4 (Cải thiện ảnh)",
         "algorithm": bm_he["algorithm"],
         "mse": bm_he["mse"],
         "psnr_db": bm_he["psnr_db"],
@@ -668,7 +668,7 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
     })
     bm_mf = benchmark_median_filter(gray, kernel_size=3, iterations=3)
     results.append({
-        "module": "TV4",
+        "module": "Phân hệ 4 (Khử nhiễu)",
         "algorithm": bm_mf["algorithm"],
         "mse": bm_mf["mse"],
         "psnr_db": bm_mf["psnr_db"],
