@@ -1286,30 +1286,42 @@ with tab3:
             st.pyplot(fig_abl)
             plt.close(fig_abl)
 
+@st.cache_data
+def get_default_graded_batch() -> List[Dict[str, Any]]:
+    """Tải và chấm điểm sẵn 5 bài thi thực tế từ thư mục data/samples để hiển thị số liệu thực."""
+    results = []
+    p = OMRPipeline(DEFAULT_KEY_PATH)
+    if os.path.exists(SAMPLES_DIR):
+        for fname in sorted(os.listdir(SAMPLES_DIR)):
+            if fname.endswith(".png"):
+                raw_sid = fname.split("_")[1] if "_" in fname else "B21DCCN001"
+                sid = raw_sid.replace("B21DCCN00", "SV-0") if "B21DCCN" in raw_sid else raw_sid
+                fpath = os.path.join(SAMPLES_DIR, fname)
+                img = cv2.imread(fpath)
+                if img is not None:
+                    res = p.process_sheet(img, sid, use_scratch_mode=False)
+                    results.append(res["grading_result"])
+    return results
+
 # ---------------------------------------------------------
 # TAB 4: THỐNG KÊ & PHỔ ĐIỂM
 # ---------------------------------------------------------
 with tab4:
     batch = st.session_state.graded_batch_results
     if not batch:
-        np.random.seed(42)
-        st.info("💡 Đang hiển thị dữ liệu mô phỏng 25 sinh viên. Khi bạn thực hiện chấm bài ở Tab 1, biểu đồ sẽ tự động chuyển sang dữ liệu thực tế!")
-        sample_scores = np.random.normal(7.8, 1.4, 25).clip(3.0, 10.0).round(1)
-        total_st = len(sample_scores)
-        q_rates = list(np.random.uniform(70, 98, 20).round(1))
-        q_rates[7] = 42.5   # Q8 hard
-        q_rates[19] = 55.0  # Q20 hard
-        q_labels = [f"Q{i:02d}" for i in range(1, 21)]
+        batch = get_default_graded_batch()
+        st.info("💡 Đang hiển thị thống kê thực tế từ **5 bài thi chuẩn (SV-01 đến SV-05)** trong hệ thống. Khi bạn thực hiện chấm bài thi mới tại **Tab 1**, biểu đồ sẽ tự động chuyển sang dữ liệu thực tế vừa chấm!")
     else:
-        st.success(f"💡 Đang hiển thị thống kê thực tế từ **{len(batch)} bài thi** vừa chấm ở Tab 1!")
-        sample_scores = np.array([r["score_10"] for r in batch])
-        total_st = len(batch)
-        q_keys = sorted({d["question"] for r in batch for d in r["details"]})
-        q_labels = [f"Q{qk:02d}" for qk in q_keys]
-        q_rates = []
-        for qk in q_keys:
-            cor = sum(1 for r in batch if any(d["question"] == qk and d["is_correct"] for d in r["details"]))
-            q_rates.append(round((cor / total_st) * 100.0, 1))
+        st.success(f"✅ Đang hiển thị thống kê thực tế từ **{len(batch)} bài thi** vừa chấm tại Tab 1!")
+
+    sample_scores = np.array([r["score_10"] for r in batch])
+    total_st = len(batch)
+    q_keys = sorted({d["question"] for r in batch for d in r["details"]})
+    q_labels = [f"Q{qk:02d}" for qk in q_keys]
+    q_rates = []
+    for qk in q_keys:
+        cor = sum(1 for r in batch if any(d["question"] == qk and d["is_correct"] for d in r["details"]))
+        q_rates.append(round((cor / total_st) * 100.0, 1))
 
     # KPI Summary Cards
     k1, k2, k3, k4 = st.columns(4)
@@ -1379,3 +1391,17 @@ with tab4:
         )
         st.pyplot(fig2)
         plt.close(fig2)
+
+    st.write("")
+    excel_out_path = os.path.join(DATA_DIR, "Ket_Qua_Cham_Thi.xlsx")
+    OMRGrader.generate_excel_report(batch, excel_out_path)
+    with open(excel_out_path, "rb") as f:
+        excel_bytes = f.read()
+
+    st.download_button(
+        label=f"📥 Tải Báo Cáo Phổ Điểm & Bảng Điểm ({len(batch)} Sinh Viên) (.xlsx)",
+        data=excel_bytes,
+        file_name="Bao_Cao_Thong_Ke_OMR.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True
+    )
