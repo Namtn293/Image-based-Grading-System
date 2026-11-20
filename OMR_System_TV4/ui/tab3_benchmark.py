@@ -438,79 +438,77 @@ def render_tab3(
 
         if st.button("Chạy Khảo Sát Thực Nghiệm", type="primary", key="sb3_btn_run"):
             with st.spinner("Đang trích xuất ảnh nắn thẳng và chạy khảo sát..."):
-                test_sheet_bgr = cv2.imread(p_abl)
-                key_file = getattr(st.session_state, "active_key_path", None)
-                if not key_file or not os.path.exists(key_file):
-                    key_file = os.path.join(os.path.dirname(samples_dir), "answer_key.csv")
-                pipeline = OMRPipeline(key_file)
-                proc_out = pipeline.process_sheet(test_sheet_bgr, use_scratch_mode=True)
-
                 gt_csv_path = p_abl.replace(".png", "_gt.csv")
-                if os.path.exists(gt_csv_path):
+                if not os.path.exists(gt_csv_path):
+                    st.error(f"Không tìm thấy file nhãn chuẩn kiểm định đi kèm: {os.path.basename(gt_csv_path)}")
+                else:
                     df_gt = pd.read_csv(gt_csv_path)
                     gt_answers = dict(zip(df_gt.iloc[:, 0].astype(int), df_gt.iloc[:, 1].astype(str).str.strip()))
-                else:
-                    st.warning(f"Không tìm thấy file nhãn chuẩn kiểm định: {os.path.basename(gt_csv_path)}")
-                    gt_answers = {}
 
-                st.session_state.tab3_ablation = run_ablation_study(
-                    warped_gray=proc_out["warped_gray"],
-                    ground_truth_answers=gt_answers,
-                    question_grid=proc_out.get("question_grid")
-                )
+                    test_sheet_bgr = cv2.imread(p_abl)
+                    pipeline = OMRPipeline(None)
+                    proc_out = pipeline.process_sheet(test_sheet_bgr, use_scratch_mode=True)
+
+                    st.session_state.tab3_ablation = run_ablation_study(
+                        warped_gray=proc_out["warped_gray"],
+                        ground_truth_answers=gt_answers,
+                        question_grid=proc_out.get("question_grid")
+                    )
 
         if st.session_state.tab3_ablation is not None:
             abl = st.session_state.tab3_ablation
-
-            st.write("#### 1. So Sánh Phân Ngưỡng: Otsu Toàn Cục vs Adaptive Mean")
-            ac1, ac2 = st.columns(2)
-            ac1.metric(
-                "Phân ngưỡng Thích nghi (Adaptive Mean)",
-                f"{abl['adaptive_accuracy_pct']:.1f}%",
-                delta="Khử bóng đổ tốt"
-            )
-            delta_diff = abl['otsu_accuracy_pct'] - abl['adaptive_accuracy_pct']
-            ac2.metric(
-                "Phân ngưỡng Otsu Toàn cục",
-                f"{abl['otsu_accuracy_pct']:.1f}%",
-                delta=f"{delta_diff:.1f}%",
-                delta_color="inverse"
-            )
-
-            if abl['adaptive_accuracy_pct'] > abl['otsu_accuracy_pct']:
-                st.info(f"Kết quả thực nghiệm: Trên ảnh bóng đổ/chênh sáng, Otsu toàn cục bị suy giảm độ chính xác xuống còn {abl['otsu_accuracy_pct']:.1f}%. Phân ngưỡng thích nghi cục bộ duy trì độ chính xác cao {abl['adaptive_accuracy_pct']:.1f}% (vượt trội +{abs(delta_diff):.1f}%).")
+            if "error" in abl:
+                st.error(abl["error"])
             else:
-                st.info("Trên ảnh có độ rọi đồng đều, cả hai phương pháp đều cho độ chính xác tương đương.")
+                st.write("#### 1. So Sánh Phân Ngưỡng: Otsu Toàn Cục vs Adaptive Mean")
+                ac1, ac2 = st.columns(2)
+                ac1.metric(
+                    "Phân ngưỡng Thích nghi (Adaptive Mean)",
+                    f"{abl['adaptive_accuracy_pct']:.1f}%",
+                    delta="Khử bóng đổ tốt"
+                )
+                delta_diff = abl['otsu_accuracy_pct'] - abl['adaptive_accuracy_pct']
+                ac2.metric(
+                    "Phân ngưỡng Otsu Toàn cục",
+                    f"{abl['otsu_accuracy_pct']:.1f}%",
+                    delta=f"{delta_diff:.1f}%",
+                    delta_color="inverse"
+                )
 
-            st.write("---")
-            st.write("#### 2. Khảo Sát Độ Nhạy Ngưỡng Diện Tích Tô ($\\tau_{\\min}$)")
-            surv = abl["threshold_survey"]
-            s_rows = []
-            for item in surv:
-                tau = item["fill_threshold"]
-                is_opt = " (Mặc định tối ưu)" if abs(tau - 0.38) < 1e-4 else ""
-                s_rows.append({
-                    "Ngưỡng diện tích tô (tau_min)": f"{tau:.2f}{is_opt}",
-                    "Độ chính xác nhận diện (%)": f"{item['mark_accuracy_pct']:.1f}%",
-                    "Số câu bỏ trống (Blank)": item["blank_count"],
-                    "Số câu phạm quy (Multiple)": item["multiple_count"]
-                })
-            df_surv = pd.DataFrame(s_rows)
-            st.dataframe(df_surv, use_container_width=True)
+                if abl['adaptive_accuracy_pct'] > abl['otsu_accuracy_pct']:
+                    st.info(f"Kết quả thực nghiệm: Trên ảnh bóng đổ/chênh sáng, Otsu toàn cục bị suy giảm độ chính xác xuống còn {abl['otsu_accuracy_pct']:.1f}%. Phân ngưỡng thích nghi cục bộ duy trì độ chính xác cao {abl['adaptive_accuracy_pct']:.1f}% (vượt trội +{abs(delta_diff):.1f}%).")
+                else:
+                    st.info("Trên ảnh có độ rọi đồng đều, cả hai phương pháp đều cho độ chính xác tương đương.")
 
-            # Accuracy curve plot with modern styling
-            fig_abl, ax_abl = plt.subplots(figsize=(7, 3.2), dpi=130)
-            apply_modern_chart_style(
-                ax_abl,
-                title="Biến thiên Độ chính xác theo Ngưỡng tô tau_min",
-                xlabel="Ngưỡng tô đậm (Fill Ratio tau)",
-                ylabel="Độ chính xác nhận diện (%)"
-            )
-            taus = [it["fill_threshold"] for it in surv]
-            accs = [it["mark_accuracy_pct"] for it in surv]
-            ax_abl.plot(taus, accs, marker="o", color="#2563EB", linewidth=2.4, markersize=6, label="Độ chính xác (%)")
-            ax_abl.axvline(0.38, color="#EF4444", linestyle="--", alpha=0.85, linewidth=1.5, label="Ngưỡng tối ưu tau=0.38")
-            ax_abl.set_ylim(min(accs) - 10 if min(accs) > 10 else 0, 105)
-            ax_abl.legend(loc="lower left", frameon=False, fontsize=9)
-            st.pyplot(fig_abl)
-            plt.close(fig_abl)
+                st.write("---")
+                st.write("#### 2. Khảo Sát Độ Nhạy Ngưỡng Diện Tích Tô ($\\tau_{\\min}$)")
+                surv = abl["threshold_survey"]
+                s_rows = []
+                for item in surv:
+                    tau = item["fill_threshold"]
+                    is_opt = " (Mặc định tối ưu)" if abs(tau - 0.38) < 1e-4 else ""
+                    s_rows.append({
+                        "Ngưỡng diện tích tô (tau_min)": f"{tau:.2f}{is_opt}",
+                        "Độ chính xác nhận diện (%)": f"{item['mark_accuracy_pct']:.1f}%",
+                        "Số câu bỏ trống (Blank)": item["blank_count"],
+                        "Số câu phạm quy (Multiple)": item["multiple_count"]
+                    })
+                df_surv = pd.DataFrame(s_rows)
+                st.dataframe(df_surv, use_container_width=True)
+
+                # Accuracy curve plot with modern styling
+                fig_abl, ax_abl = plt.subplots(figsize=(7, 3.2), dpi=130)
+                apply_modern_chart_style(
+                    ax_abl,
+                    title="Biến thiên Độ chính xác theo Ngưỡng tô tau_min",
+                    xlabel="Ngưỡng tô đậm (Fill Ratio tau)",
+                    ylabel="Độ chính xác nhận diện (%)"
+                )
+                taus = [it["fill_threshold"] for it in surv]
+                accs = [it["mark_accuracy_pct"] for it in surv]
+                ax_abl.plot(taus, accs, marker="o", color="#2563EB", linewidth=2.4, markersize=6, label="Độ chính xác (%)")
+                ax_abl.axvline(0.38, color="#EF4444", linestyle="--", alpha=0.85, linewidth=1.5, label="Ngưỡng tối ưu tau=0.38")
+                ax_abl.set_ylim(min(accs) - 10 if min(accs) > 10 else 0, 105)
+                ax_abl.legend(loc="lower left", frameon=False, fontsize=9)
+                st.pyplot(fig_abl)
+                plt.close(fig_abl)

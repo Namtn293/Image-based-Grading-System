@@ -323,9 +323,22 @@ def render_tab1(
                 if st.button("Cập Nhật", use_container_width=True, key="tab1_override_btn"):
                     current_ans_map = {d["question"]: d["student_ans"] for d in gr["details"]}
                     current_ans_map[q_to_edit] = new_opt
-                    updated_gr = pipeline.grader.grade_student(gr["student_id"], current_ans_map)
+                    updated_gr = pipeline.grader.grade_student(
+                        gr["student_id"],
+                        current_ans_map,
+                        erased_questions=active_res.get("erased_questions")
+                    )
                     vis_base = cv2.cvtColor(active_res["warped_gray"], cv2.COLOR_GRAY2BGR)
-                    updated_img = pipeline._annotate_sheet_results(vis_base, updated_gr, ratios, fill_thresh)
+                    updated_img = pipeline._annotate_sheet_results(
+                        vis_base,
+                        updated_gr,
+                        ratios,
+                        fill_thresh,
+                        question_grid=active_res.get("question_grid"),
+                        bubble_radius=active_res.get("bubble_radius"),
+                        warning=active_res.get("warning"),
+                        detected_questions=active_res.get("detected_questions")
+                    )
                     st.session_state.tab1_processed_items[selected_idx]["grading_result"] = updated_gr
                     st.session_state.tab1_processed_items[selected_idx]["annotated_image"] = updated_img
                     st.session_state.graded_batch_results = [

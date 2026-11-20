@@ -222,21 +222,19 @@ def extract_candidate_bubbles(
                 and 14 <= bw <= 50 and 14 <= bh <= 50 and s["extent"] >= 0.20):
                 bubbles.append(s["centroid"])
     else:
-        # Extract bubble contour candidates via OpenCV baseline
+        # Extract bubble contour candidates via OpenCV baseline with aligned params
         thresh = cv2.adaptiveThreshold(
-            warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
+            warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 15
         )
         cnts, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        min_area = int(np.pi * (bubble_radius * 0.4) ** 2)
-        max_area = int(np.pi * (bubble_radius * 2.8) ** 2)
         for c in cnts:
             area = cv2.contourArea(c)
-            if min_area <= area <= max_area:
+            if 80 <= area <= 1500:
                 bx, by, bw, bh = cv2.boundingRect(c)
-                aspect = float(bw) / float(bh)
-                if 0.65 <= aspect <= 1.5:
-                    peri = cv2.arcLength(c, True)
-                    if 4 * np.pi * area / (peri * peri + 1e-5) > 0.30:
+                if bw > 0 and bh > 0:
+                    aspect = float(bw) / float(bh)
+                    extent = area / float(bw * bh)
+                    if 0.65 <= aspect <= 1.55 and 14 <= bw <= 50 and 14 <= bh <= 50 and extent >= 0.20:
                         bubbles.append((bx + bw / 2.0, by + bh / 2.0))
 
     return [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
@@ -582,21 +580,15 @@ class OMRPipeline:
 
         # --- Stage 3: Mark Extraction ---
         t0 = time.perf_counter()
-        total_q = len(self.grader.answer_key) if self.grader.answer_key else 20
-        answers = None
-        ratios = None
-        vis_warped = None
-        erased_questions = {}
-        actual_mode = "Scratch (NumPy)" if use_scratch_mode else "OpenCV Baseline"
-        fallback_warning = None
-
         # Extract candidate bubbles once to avoid duplicate CCL runs
         candidate_bubbles = extract_candidate_bubbles(warped_gray, use_scratch=use_scratch_mode)
 
         # Detect physical sheet question count and check structure mismatch
         detected_q = detect_sheet_questions(warped_gray, use_scratch=use_scratch_mode, candidate_bubbles=candidate_bubbles)
+        total_q = len(self.grader.answer_key) if self.grader.answer_key else (detected_q if detected_q > 0 else 20)
+
         sheet_warning = None
-        if detected_q > 0 and abs(detected_q - total_q) >= 4:
+        if detected_q > 0 and self.grader.answer_key and abs(detected_q - total_q) >= 4:
             sheet_warning = (
                 f"Cảnh báo cấu trúc: Phiếu bài thi thực tế có khoảng {detected_q} câu hỏi "
                 f"({detected_q // 2} hàng), nhưng file đáp án chuẩn đang cấu hình {total_q} câu. "
@@ -606,10 +598,17 @@ class OMRPipeline:
         # Dynamically resolve question bubble grid (adaptive to custom uploads or standard template)
         grid, b_radius = _resolve_bubble_grid(warped_gray, total_q, use_scratch=use_scratch_mode, candidate_bubbles=candidate_bubbles)
 
+        answers = None
+        ratios = None
+        vis_warped = None
+        erased_questions = {}
+        actual_mode = "Scratch (NumPy)" if use_scratch_mode else "OpenCV Baseline"
+        fallback_warning = None
+
         if use_scratch_mode and TV3PipelineConfig is not None and TV3SegmentationPipeline is not None:
             # Direct invocation of TV3 core segmentation pipeline with unified parameters
             try:
-                inner_r = max(b_radius - 2, 5)
+                inner_r = max(b_radius - 2, 4)
                 config_tv3 = TV3PipelineConfig(
                     num_questions=total_q,
                     tau_min=fill_threshold,
@@ -661,7 +660,30 @@ class OMRPipeline:
 
         # --- Stage 4: Grading & Final Color-Coded Annotation ---
         t0 = time.perf_counter()
-        grading_result = self.grader.grade_student(student_id, answers, erased_questions=erased_questions)
+        if self.grader.answer_key:
+            grading_result = self.grader.grade_student(student_id, answers, erased_questions=erased_questions)
+        else:
+            grading_result = {
+                "student_id": student_id,
+                "total_questions": len(answers) if answers else 20,
+                "correct_count": 0,
+                "incorrect_count": 0,
+                "blank_count": sum(1 for a in (answers or {}).values() if a == "BLANK"),
+                "multiple_count": sum(1 for a in (answers or {}).values() if a == "MULTIPLE"),
+                "score_10": 0.0,
+                "details": [
+                    {
+                        "question": q,
+                        "student_ans": a,
+                        "correct_ans": "N/A",
+                        "status": "VALID" if a not in ("BLANK", "MULTIPLE") else a,
+                        "is_correct": False,
+                        "is_erased": bool(erased_questions and q in erased_questions)
+                    }
+                    for q, a in sorted((answers or {}).items())
+                ],
+                "erased_questions": list(erased_questions.keys()) if erased_questions else []
+            }
         combined_warning = sheet_warning
         if fallback_warning:
             combined_warning = f"{fallback_warning} | {sheet_warning}" if sheet_warning else fallback_warning
@@ -690,6 +712,8 @@ class OMRPipeline:
             "grading_result": grading_result,
             "corners": corners,
             "warped_gray": warped_gray,
+            "question_grid": grid,
+            "bubble_radius": b_radius,
             "annotated_image": annotated_image,
             "fill_ratios": ratios,
             "latencies": latencies,
@@ -734,8 +758,11 @@ class OMRPipeline:
             status = item["status"]
 
             for opt in options:
-                center_x, center_y = question_grid[q][opt]
-                cx, cy = int(round(center_x)), int(round(center_y))
+                if question_grid and q in question_grid and opt in question_grid[q]:
+                    center_x, center_y = question_grid[q][opt]
+                    cx, cy = int(round(center_x)), int(round(center_y))
+                else:
+                    continue
 
                 if status == "CORRECT" and opt == stu_ans:
                     # Student answered correctly -> Bold Green Circle
@@ -758,11 +785,17 @@ class OMRPipeline:
                         cv2.circle(img, (cx, cy), bubble_radius + 3, COLOR_WARNING, 3)
                     if opt == cor_ans:
                         cv2.circle(img, (cx, cy), bubble_radius + 6, COLOR_CORRECT, 2)
+                elif cor_ans == "N/A" and opt == stu_ans and stu_ans not in ("BLANK", "MULTIPLE"):
+                    cv2.circle(img, (cx, cy), bubble_radius + 3, (255, 180, 40), 2)
 
             # Draw short status tag on the right side of the question row
-            d_x, d_y = question_grid[q]["D"]
-            last_x = int(round(d_x + bubble_radius * 1.5 + 8))
-            row_cy = int(round(d_y))
+            if question_grid and q in question_grid and "D" in question_grid[q]:
+                d_x, d_y = question_grid[q]["D"]
+                last_x = int(round(d_x + bubble_radius * 1.5 + 8))
+                row_cy = int(round(d_y))
+            else:
+                continue
+
             if item.get("is_erased"):
                 cv2.putText(img, f"TAY XOA ({stu_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.38, COLOR_WARNING, 1)
             elif status == "CORRECT":
@@ -773,6 +806,8 @@ class OMRPipeline:
                 cv2.putText(img, f"TRONG ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
             elif status == "MULTIPLE":
                 cv2.putText(img, f"LOI >1 ({cor_ans})", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COLOR_WARNING, 1)
+            elif cor_ans == "N/A":
+                cv2.putText(img, f"CHON: {stu_ans}", (last_x, row_cy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (230, 230, 230), 1)
 
         # Draw top banner (above fiducial border at y=62)
         if warning and ("Cảnh báo cấu trúc" in warning or "LECH DE THI" in warning):

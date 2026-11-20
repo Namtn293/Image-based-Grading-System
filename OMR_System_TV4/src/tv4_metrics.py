@@ -563,12 +563,23 @@ def run_ablation_study(
     if thresholds is None:
         thresholds = [0.25, 0.30, 0.35, 0.38, 0.45, 0.50]
 
-    total_q = len(ground_truth_answers) if ground_truth_answers else 20
+    if not ground_truth_answers:
+        return {
+            "error": "Không có dữ liệu đáp án chuẩn (Ground Truth) để tính độ chính xác kiểm định.",
+            "otsu_accuracy_pct": 0.0,
+            "adaptive_accuracy_pct": 0.0,
+            "threshold_survey": [],
+        }
+
+    total_q = len(ground_truth_answers)
 
     # Auto resolve grid if not provided to match pipeline behavior
     if question_grid is None:
         try:
-            from pipeline_coordinator import _resolve_bubble_grid
+            try:
+                from .pipeline_coordinator import _resolve_bubble_grid
+            except ImportError:
+                from pipeline_coordinator import _resolve_bubble_grid
             resolved_grid, _ = _resolve_bubble_grid(warped_gray, total_q, use_scratch=True)
             question_grid = resolved_grid
         except Exception:
