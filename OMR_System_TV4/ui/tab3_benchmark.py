@@ -439,7 +439,10 @@ def render_tab3(
         if st.button("Chạy Khảo Sát Thực Nghiệm", type="primary", key="sb3_btn_run"):
             with st.spinner("Đang trích xuất ảnh nắn thẳng và chạy khảo sát..."):
                 test_sheet_bgr = cv2.imread(p_abl)
-                pipeline = OMRPipeline()
+                key_file = getattr(st.session_state, "active_key_path", None)
+                if not key_file or not os.path.exists(key_file):
+                    key_file = os.path.join(os.path.dirname(samples_dir), "answer_key.csv")
+                pipeline = OMRPipeline(key_file)
                 proc_out = pipeline.process_sheet(test_sheet_bgr, use_scratch_mode=True)
 
                 gt_csv_path = p_abl.replace(".png", "_gt.csv")
@@ -447,24 +450,13 @@ def render_tab3(
                     df_gt = pd.read_csv(gt_csv_path)
                     gt_answers = dict(zip(df_gt.iloc[:, 0].astype(int), df_gt.iloc[:, 1].astype(str).str.strip()))
                 else:
-                    if "Kịch bản 3" in abl_src:
-                        gt_answers = {
-                            1: 'A', 2: 'C', 3: 'B', 4: 'A', 5: 'A', 6: 'B', 7: 'C', 8: 'D', 9: 'B', 10: 'C',
-                            11: 'B', 12: 'D', 13: 'A', 14: 'C', 15: 'C', 16: 'D', 17: 'A', 18: 'B', 19: 'C', 20: 'BLANK'
-                        }
-                    elif "Kịch bản 1" in abl_src:
-                        gt_answers = {
-                            1: 'A', 2: 'C', 3: 'B', 4: 'D', 5: 'A', 6: 'B', 7: 'C', 8: 'A', 9: 'A', 10: 'C',
-                            11: 'B', 12: 'D', 13: 'A', 14: 'C', 15: 'B', 16: 'D', 17: 'A', 18: 'B', 19: 'BLANK', 20: 'B'
-                        }
-                    else:
-                        gt_answers = {
-                            1: 'A', 2: 'C', 3: 'B', 4: 'D', 5: 'A', 6: 'B', 7: 'C', 8: 'D', 9: 'A', 10: 'C',
-                            11: 'B', 12: 'D', 13: 'A', 14: 'C', 15: 'B', 16: 'D', 17: 'A', 18: 'B', 19: 'C', 20: 'C'
-                        }
+                    st.warning(f"Không tìm thấy file nhãn chuẩn kiểm định: {os.path.basename(gt_csv_path)}")
+                    gt_answers = {}
+
                 st.session_state.tab3_ablation = run_ablation_study(
                     warped_gray=proc_out["warped_gray"],
-                    ground_truth_answers=gt_answers
+                    ground_truth_answers=gt_answers,
+                    question_grid=proc_out.get("question_grid")
                 )
 
         if st.session_state.tab3_ablation is not None:

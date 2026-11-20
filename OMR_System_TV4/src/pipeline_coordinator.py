@@ -6,8 +6,9 @@ Supports both 100% Scratch NumPy mode and OpenCV Baseline mode with detailed lat
 """
 
 from __future__ import annotations
+import os
 import time
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List, Union
 import numpy as np
 import cv2
 
@@ -199,30 +200,17 @@ def _warp_perspective_cv(image: np.ndarray, corners: np.ndarray, target_width: i
     return cv2.warpPerspective(image, matrix, (target_width, target_height))
 
 
-def _resolve_bubble_grid(
+def extract_candidate_bubbles(
     warped_gray: np.ndarray,
-    total_questions: int = 20,
     use_scratch: bool = True
-) -> Tuple[Dict[int, Dict[str, Tuple[float, float]]], int]:
-    """Dynamically resolve bubble grid coordinates for any exam sheet.
-
-    If the sheet matches the standard PTIT template within tolerance, standard reference
-    coordinates are preserved for 100% mathematical consistency.
-    If the sheet is a cropped upload, phone photo, or non-standard scan, the grid parameters
-    (start_y, row_height, col1_x, col2_x, step_x) adaptively adjust to the true bubble marks.
-    In Scratch mode, candidate bubble extraction runs 100% from scratch via TV3's adaptive threshold & CCL.
+) -> List[Tuple[float, float]]:
+    """Extract candidate bubble centroids from rectified exam sheet.
+    Reused across question count detection and bubble grid resolution to avoid duplicate CCL runs.
     """
+    if warped_gray is None or warped_gray.size == 0:
+        return []
     h, w = warped_gray.shape[:2]
-    questions_per_col = (total_questions + 1) // 2
-
-    # Standard template baseline parameters
-    def_start_y = int(h * 0.16)
-    def_end_y = int(h * 0.89)
-    def_row_height = (def_end_y - def_start_y) / float(questions_per_col)
-    def_col1_x = int(w * 0.13)
-    def_col2_x = int(w * 0.57)
     bubble_radius = int(min(w, h) * 0.018)
-    def_dx = bubble_radius * 2.8
 
     bubbles = []
     if use_scratch and adaptive_mean_threshold_scratch is not None and two_pass_ccl_scratch is not None:
@@ -251,7 +239,39 @@ def _resolve_bubble_grid(
                     if 4 * np.pi * area / (peri * peri + 1e-5) > 0.30:
                         bubbles.append((bx + bw / 2.0, by + bh / 2.0))
 
-    inner = [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
+    return [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
+
+
+def _resolve_bubble_grid(
+    warped_gray: np.ndarray,
+    total_questions: int = 20,
+    use_scratch: bool = True,
+    candidate_bubbles: Optional[List[Tuple[float, float]]] = None
+) -> Tuple[Dict[int, Dict[str, Tuple[float, float]]], int]:
+    """Dynamically resolve bubble grid coordinates for any exam sheet.
+
+    If the sheet matches the standard PTIT template within tolerance, standard reference
+    coordinates are preserved for 100% mathematical consistency.
+    If the sheet is a cropped upload, phone photo, or non-standard scan, the grid parameters
+    (start_y, row_height, col1_x, col2_x, step_x) adaptively adjust to the true bubble marks.
+    In Scratch mode, candidate bubble extraction runs 100% from scratch via TV3's adaptive threshold & CCL.
+    """
+    h, w = warped_gray.shape[:2]
+    questions_per_col = (total_questions + 1) // 2
+
+    # Standard template baseline parameters
+    def_start_y = int(h * 0.16)
+    def_end_y = int(h * 0.89)
+    def_row_height = (def_end_y - def_start_y) / float(questions_per_col)
+    def_col1_x = int(w * 0.13)
+    def_col2_x = int(w * 0.57)
+    bubble_radius = int(min(w, h) * 0.018)
+    def_dx = bubble_radius * 2.8
+
+    if candidate_bubbles is not None:
+        inner = candidate_bubbles
+    else:
+        inner = extract_candidate_bubbles(warped_gray, use_scratch=use_scratch)
 
     start_y = float(def_start_y)
     row_height = float(def_row_height)
@@ -353,7 +373,11 @@ def _resolve_bubble_grid(
     return grid, bubble_radius
 
 
-def detect_sheet_questions(warped_gray: np.ndarray, use_scratch: bool = True) -> int:
+def detect_sheet_questions(
+    warped_gray: np.ndarray,
+    use_scratch: bool = True,
+    candidate_bubbles: Optional[List[Tuple[float, float]]] = None
+) -> int:
     """Detects the approximate number of question bubbles/rows on the rectified exam sheet.
 
     Returns estimated total questions (e.g. 10, 20, 30), or 0 if indeterminate.
@@ -363,35 +387,12 @@ def detect_sheet_questions(warped_gray: np.ndarray, use_scratch: bool = True) ->
     if warped_gray is None or warped_gray.size == 0:
         return 0
     h, w = warped_gray.shape[:2]
-    bubble_radius = int(min(w, h) * 0.018)
 
-    bubbles = []
-    if use_scratch and adaptive_mean_threshold_scratch is not None and two_pass_ccl_scratch is not None:
-        thresh = adaptive_mean_threshold_scratch(warped_gray, block_size=31, C=15.0)
-        _, _, raw_stats = two_pass_ccl_scratch(thresh, connectivity=8)
-        for s in raw_stats:
-            bw, bh = s["bbox"][2], s["bbox"][3]
-            if (80 <= s["area"] <= 1500 and 0.65 <= s["aspect_ratio"] <= 1.55 
-                and 14 <= bw <= 50 and 14 <= bh <= 50 and s["extent"] >= 0.20):
-                bubbles.append(s["centroid"])
+    if candidate_bubbles is not None:
+        inner = candidate_bubbles
     else:
-        thresh = cv2.adaptiveThreshold(
-            warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42
-        )
-        cnts, _ = cv2.findContours(thresh, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        min_area = int(np.pi * (bubble_radius * 0.4) ** 2)
-        max_area = int(np.pi * (bubble_radius * 2.8) ** 2)
-        for c in cnts:
-            area = cv2.contourArea(c)
-            if min_area <= area <= max_area:
-                bx, by, bw, bh = cv2.boundingRect(c)
-                aspect = float(bw) / float(bh)
-                if 0.65 <= aspect <= 1.5:
-                    peri = cv2.arcLength(c, True)
-                    if 4 * np.pi * area / (peri * peri + 1e-5) > 0.30:
-                        bubbles.append((bx + bw / 2.0, by + bh / 2.0))
+        inner = extract_candidate_bubbles(warped_gray, use_scratch=use_scratch)
 
-    inner = [b for b in bubbles if 0.05 * h <= b[1] <= 0.95 * h]
     if len(inner) < 12:
         return 0
 
@@ -489,11 +490,17 @@ class OMRPipeline:
     """End-to-End Pipeline Manager for Automatic OMR Processing."""
 
     def __init__(self, answer_key_path: Optional[str] = None):
+        if answer_key_path is None:
+            default_key = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "answer_key.csv"
+            )
+            if os.path.exists(default_key):
+                answer_key_path = default_key
         self.grader = OMRGrader(answer_key_path)
 
     def process_sheet(
         self,
-        image_bgr: np.ndarray,
+        image_bgr: Union[np.ndarray, str, os.PathLike],
         student_id: str = "SV001",
         use_scratch_mode: bool = True,
         apply_enhancement: bool = True,
@@ -510,10 +517,18 @@ class OMRPipeline:
         latencies = {}
         t_start = time.perf_counter()
 
+        # Handle image path input if provided as string or PathLike
+        if isinstance(image_bgr, (str, os.PathLike)):
+            img_loaded = cv2.imdecode(np.fromfile(str(image_bgr), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img_loaded is None:
+                raise FileNotFoundError(f"Không thể tải ảnh bài thi từ đường dẫn: {image_bgr}")
+            img_work = img_loaded
+        else:
+            img_work = image_bgr
+
         # --- Stage 0: Input Sanitization & Resolution Normalization (Report Section 3.1) ---
         # Normalize high-resolution smartphone captures (e.g. 3000x4000) to standard height H=1000 px.
         # This reduces 2D convolution computation by ~12x to ~43x while preserving crisp 18x18 px bubble ROIs.
-        img_work = image_bgr
         if img_work.ndim == 3 and img_work.shape[2] >= 4:
             img_work = img_work[:, :, :3]
 
@@ -575,8 +590,11 @@ class OMRPipeline:
         actual_mode = "Scratch (NumPy)" if use_scratch_mode else "OpenCV Baseline"
         fallback_warning = None
 
+        # Extract candidate bubbles once to avoid duplicate CCL runs
+        candidate_bubbles = extract_candidate_bubbles(warped_gray, use_scratch=use_scratch_mode)
+
         # Detect physical sheet question count and check structure mismatch
-        detected_q = detect_sheet_questions(warped_gray, use_scratch=use_scratch_mode)
+        detected_q = detect_sheet_questions(warped_gray, use_scratch=use_scratch_mode, candidate_bubbles=candidate_bubbles)
         sheet_warning = None
         if detected_q > 0 and abs(detected_q - total_q) >= 4:
             sheet_warning = (
@@ -586,7 +604,7 @@ class OMRPipeline:
             )
 
         # Dynamically resolve question bubble grid (adaptive to custom uploads or standard template)
-        grid, b_radius = _resolve_bubble_grid(warped_gray, total_q, use_scratch=use_scratch_mode)
+        grid, b_radius = _resolve_bubble_grid(warped_gray, total_q, use_scratch=use_scratch_mode, candidate_bubbles=candidate_bubbles)
 
         if use_scratch_mode and TV3PipelineConfig is not None and TV3SegmentationPipeline is not None:
             # Direct invocation of TV3 core segmentation pipeline with unified parameters

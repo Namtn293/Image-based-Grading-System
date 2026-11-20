@@ -458,29 +458,41 @@ def benchmark_all_modules(image: np.ndarray) -> List[Dict[str, Any]]:
 def _extract_bubble_answers_from_binary(
     binary_img: np.ndarray,
     total_questions: int = 20,
-    fill_threshold: float = 0.38
+    fill_threshold: float = 0.38,
+    delta_tau_min: float = 0.15,
+    question_grid: Optional[Dict[int, Dict[str, Tuple[float, float]]]] = None,
+    bubble_radius: Optional[int] = None
 ) -> Tuple[Dict[int, str], Dict[int, Dict[str, float]]]:
-    """Helper for evaluating bubble fills on any binary image without external dependencies."""
+    """Helper for evaluating bubble fills on any binary image.
+    Supports dynamically resolved question_grid and applies delta_tau rule for erasure parity with main pipeline.
+    """
     h, w = binary_img.shape[:2]
     questions_per_col = (total_questions + 1) // 2
-    start_y, end_y = int(h * 0.16), int(h * 0.89)
-    col1_x, col2_x = int(w * 0.13), int(w * 0.57)
-    row_height = (end_y - start_y) / float(questions_per_col)
-    bubble_radius = int(min(w, h) * 0.018)
-    inner_radius = max(bubble_radius - 3, 4)
+    if bubble_radius is None:
+        bubble_radius = int(min(w, h) * 0.018)
+    inner_radius = max(bubble_radius - 2, 4)
     yy, xx = np.ogrid[-inner_radius:inner_radius + 1, -inner_radius:inner_radius + 1]
     circle_mask = (xx ** 2 + yy ** 2) <= (inner_radius ** 2)
     mask_area = float(np.sum(circle_mask))
 
+    def_start_y, def_end_y = int(h * 0.16), int(h * 0.89)
+    def_col1_x, def_col2_x = int(w * 0.13), int(w * 0.57)
+    def_row_height = (def_end_y - def_start_y) / float(questions_per_col)
+
     ans_dict: Dict[int, str] = {}
     ratios_dict: Dict[int, Dict[str, float]] = {}
     for q in range(1, total_questions + 1):
-        row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
-        base_x = col1_x if q <= questions_per_col else col2_x
-        center_y = int(start_y + (row_idx + 0.5) * row_height)
         q_rat: Dict[str, float] = {}
         for opt_idx, opt in enumerate(["A", "B", "C", "D"]):
-            center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
+            if question_grid is not None and q in question_grid and opt in question_grid[q]:
+                center_x, center_y = question_grid[q][opt]
+                center_x, center_y = int(round(center_x)), int(round(center_y))
+            else:
+                row_idx = (q - 1) if q <= questions_per_col else (q - 1 - questions_per_col)
+                base_x = def_col1_x if q <= questions_per_col else def_col2_x
+                center_y = int(def_start_y + (row_idx + 0.5) * def_row_height)
+                center_x = int(base_x + (opt_idx + 1) * (bubble_radius * 2.8))
+
             y1, y2 = center_y - inner_radius, center_y + inner_radius + 1
             x1, x2 = center_x - inner_radius, center_x + inner_radius + 1
             if y1 >= 0 and y2 <= h and x1 >= 0 and x2 <= w:
@@ -490,18 +502,31 @@ def _extract_bubble_answers_from_binary(
                 ratio = 0.0
             q_rat[opt] = round(ratio, 4)
         ratios_dict[q] = q_rat
+
+        # Classification rule with Delta-tau parity
         cands = [opt for opt, r in q_rat.items() if r >= fill_threshold]
-        ans_dict[q] = "BLANK" if len(cands) == 0 else (cands[0] if len(cands) == 1 else "MULTIPLE")
+        if len(cands) == 0:
+            ans_dict[q] = "BLANK"
+        elif len(cands) == 1:
+            ans_dict[q] = cands[0]
+        else:
+            sorted_cands = sorted(q_rat.items(), key=lambda x: x[1], reverse=True)
+            if sorted_cands[0][1] - sorted_cands[1][1] >= delta_tau_min:
+                ans_dict[q] = sorted_cands[0][0]
+            else:
+                ans_dict[q] = "MULTIPLE"
+
     return ans_dict, ratios_dict
 
 
 def run_ablation_study(
     warped_gray: np.ndarray,
     ground_truth_answers: Dict[int, Any],
-    thresholds: Optional[List[float]] = None
+    thresholds: Optional[List[float]] = None,
+    question_grid: Optional[Dict[int, Dict[str, Tuple[float, float]]]] = None
 ) -> Dict[str, Any]:
     """Run Ablation Study (Section 6.2):
-    1. Compare Global Otsu vs Adaptive Mean Thresholding on the sheet.
+    1. Compare Global Otsu vs Adaptive Mean Thresholding on the sheet (using unified pipeline params).
     2. Survey fill_threshold tau_min in {0.25, 0.30, 0.35, 0.38, 0.45, 0.50}.
     """
     has_tv3 = False
@@ -540,33 +565,58 @@ def run_ablation_study(
 
     total_q = len(ground_truth_answers) if ground_truth_answers else 20
 
+    # Auto resolve grid if not provided to match pipeline behavior
+    if question_grid is None:
+        try:
+            from pipeline_coordinator import _resolve_bubble_grid
+            resolved_grid, _ = _resolve_bubble_grid(warped_gray, total_q, use_scratch=True)
+            question_grid = resolved_grid
+        except Exception:
+            question_grid = None
+
     kernel3 = np.ones((3, 3), np.uint8)
     if has_tv3:
-        adap_bin = adaptive_mean_threshold_scratch(warped_gray, block_size=31, C=15.0)
+        # Use unified pipeline configuration: block_size=51, C=42.0
+        adap_bin = adaptive_mean_threshold_scratch(warped_gray, block_size=51, C=42.0)
         adap_clean = morphology_open_scratch(adap_bin, kernel3)
-        ans_adap, ratios_adap = _extract_bubble_answers_from_binary(adap_clean, total_q, fill_threshold=0.38)
+        ans_adap, ratios_adap = _extract_bubble_answers_from_binary(
+            adap_clean, total_q, fill_threshold=0.38, delta_tau_min=0.15, question_grid=question_grid
+        )
 
         _, otsu_bin = otsu_threshold_scratch(warped_gray, method="BINARY_INV")
         otsu_clean = morphology_open_scratch(otsu_bin, kernel3)
     else:
         adap_bin = cv2.adaptiveThreshold(warped_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 42)
         adap_clean = cv2.morphologyEx(adap_bin, cv2.MORPH_OPEN, kernel3)
-        ans_adap, ratios_adap = _extract_bubble_answers_from_binary(adap_clean, total_q, fill_threshold=0.38)
+        ans_adap, ratios_adap = _extract_bubble_answers_from_binary(
+            adap_clean, total_q, fill_threshold=0.38, delta_tau_min=0.15, question_grid=question_grid
+        )
 
         _, otsu_bin = cv2.threshold(warped_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         otsu_clean = cv2.morphologyEx(otsu_bin, cv2.MORPH_OPEN, kernel3)
 
     acc_adap = calculate_mark_accuracy(ans_adap, ground_truth_answers)
-    ans_otsu, _ = _extract_bubble_answers_from_binary(otsu_clean, total_q, fill_threshold=0.38)
+    ans_otsu, _ = _extract_bubble_answers_from_binary(
+        otsu_clean, total_q, fill_threshold=0.38, delta_tau_min=0.15, question_grid=question_grid
+    )
     acc_otsu = calculate_mark_accuracy(ans_otsu, ground_truth_answers)
 
-    # Part B: Survey fill_threshold tau_min
+    # Part B: Survey fill_threshold tau_min with delta_tau erasure rule
     tau_survey = []
     for tau in thresholds:
         ans_t: Dict[int, str] = {}
         for q, q_rat in ratios_adap.items():
             cands = [opt for opt, r in q_rat.items() if r >= tau]
-            ans_t[q] = "BLANK" if len(cands) == 0 else (cands[0] if len(cands) == 1 else "MULTIPLE")
+            if len(cands) == 0:
+                ans_t[q] = "BLANK"
+            elif len(cands) == 1:
+                ans_t[q] = cands[0]
+            else:
+                sorted_c = sorted(q_rat.items(), key=lambda x: x[1], reverse=True)
+                if sorted_c[0][1] - sorted_c[1][1] >= 0.15:
+                    ans_t[q] = sorted_c[0][0]
+                else:
+                    ans_t[q] = "MULTIPLE"
         acc_t = calculate_mark_accuracy(ans_t, ground_truth_answers)
         tau_survey.append({
             "fill_threshold": tau,
