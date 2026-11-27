@@ -22,7 +22,7 @@ Theo đề cương phân công BTL, Thành viên 4 đảm nhiệm các phần vi
    - Đọc và xuất ma trận điểm ảnh mức xám dạng số học $[0 \dots 255]$ ra file `.csv`, phục vụ nghiệm thu chi tiết từng pixel theo yêu cầu của giảng viên tại Slide 10–12.
 4. **Bộ đo đạc đối chứng định lượng (Quantitative Benchmark):**
    - Độc lập chạy các hàm thư viện chuẩn `OpenCV` song song với thuật toán tự cài đặt của cả 4 thành viên.
-   - Tự động tính toán các chỉ số toán học: Sai số toàn phương trung bình (**MSE**), Tỷ số tín hiệu trên nhiễu đỉnh (**PSNR**), Độ tương đồng diện tích (**IoU/Dice**), Độ lệch ngưỡng Otsu ($\Delta T = |T^*_{\text{scratch}} - T^*_{\text{OpenCV}}|$), và Thời gian thực thi (Latency).
+   - Tự động tính toán các chỉ số toán học: Sai số toàn phương trung bình (**MSE**), Tỷ số tín hiệu trên nhiễu đỉnh (**PSNR**), Độ tương đồng diện tích (**IoU/Dice**), Độ lệch ngưỡng Otsu ($\Delta T = |T_{\text{scratch}}^* - T_{\text{OpenCV}}^*|$), và Thời gian thực thi (Latency).
 5. **Logic chấm điểm, định hướng NCC & Xuất báo cáo Excel chuyên nghiệp:**
    - Tích hợp so khớp mẫu **NCC (Normalized Cross-Correlation)** với Anchor Marker đồng tâm ở góc Top-Right để tự động nhận diện và chuẩn hóa phiếu bị xoay $0^\circ / 90^\circ / 180^\circ / 270^\circ$.
    - Thuật toán chấm điểm thang 10, phân loại chính xác các trạng thái: Đúng, Sai, Bỏ trống (Blank), Phạm quy (Multiple marks) và giải mã vết tẩy xóa theo luật $\Delta\tau = \tau_{(1)} - \tau_{(2)} \ge 0.15$.
@@ -38,34 +38,72 @@ Theo đề cương phân công BTL, Thành viên 4 đảm nhiệm các phần vi
 
 ### 2.1. Cân bằng lược đồ mức xám (Histogram Equalization)
 Cho ảnh mức xám $I \in [0, L-1]$ kích thước $M \times N$ (với $L = 256$):
+
 1. **Tính mật độ xác suất mức xám:**
-   $$p_r(r_k) = \frac{n_k}{M \cdot N}, \quad k = 0, 1, \dots, L-1$$
+
+   $$
+   p_r(r_k) = \frac{n_k}{M \cdot N}, \quad k = 0, 1, \dots, L-1
+   $$
+
 2. **Tính hàm phân phối tích lũy (CDF):**
-   $$\text{CDF}(k) = \sum_{j=0}^{k} p_r(r_j)$$
+
+   $$
+   \text{CDF}(k) = \sum_{j=0}^{k} p_r(r_j)
+   $$
+
 3. **Ánh xạ mức xám chuẩn hóa (Cumulative Histogram Mapping):**
-   $$s_k = T(r_k) = \text{round}\left( \frac{\text{CDF}(k) - \text{CDF}_{\min}}{1 - \text{CDF}_{\min}} \cdot (L - 1) \right)$$
-   *Kết quả thực nghiệm trên ảnh kiểm thử: Sai số $\text{MSE} = 0.0$, $\text{PSNR} = 100.0\text{ dB}$, khớp tuyệt đối $100\%$ so với hàm `cv2.equalizeHist()`.*
+
+   $$
+   s_k = T(r_k) = \mathrm{round}\left( \frac{\mathrm{CDF}(k) - \mathrm{CDF_{\min}}}{1 - \mathrm{CDF_{\min}}} \cdot (L - 1) \right)
+   $$
+
+   *Kết quả thực nghiệm trên ảnh kiểm thử:* Sai số $\mathrm{MSE} = 0.0$, $\mathrm{PSNR} = 100.0\text{ dB}$, khớp tuyệt đối 100% so với hàm `cv2.equalizeHist()`.
 
 ### 2.2. Bộ lọc trung vị không gian (2D Median Filter)
 Với cửa sổ lân cận kích thước $k \times k$ (với $k = 2r + 1$):
+
 1. **Đệm biên thủ công (`_pad_2d_scratch`):**
-   - Mặc định dùng **Edge / Replicate Padding** (nhân bản pixel biên, khớp $100\%$ với `cv2.BORDER_REPLICATE` của OpenCV); hỗ trợ thêm `reflect` và `constant`.
+   - Mặc định dùng **Edge / Replicate Padding** (nhân bản pixel biên, khớp 100% với `cv2.BORDER_REPLICATE` của OpenCV); hỗ trợ thêm `reflect` và `constant`.
 2. **Tính giá trị trung vị trong lân cận:**
-   $$I_{\text{out}}(x, y) = \text{median}\left( \{ I_{\text{pad}}(x + u, y + v) \mid -r \le u, v \le r \} \right)$$
-   - Với $k \le 3$ dùng mạng so sánh-hoán đổi (vectorized insertion sort); với $k \ge 5$ dùng `np.partition` ($O(N)$) để đạt tốc độ cao mà vẫn khớp $100\%$ kết quả OpenCV.
-   *Kết quả thực nghiệm: Loại bỏ triệt để $100\%$ các điểm nhiễu muối tiêu nhân tạo trên ma trận mẫu, chỉ số $\text{MSE} = 0.0$, $\text{PSNR} = 100.0\text{ dB}$ so với `cv2.medianBlur`.*
+
+   $$
+   I_{\mathrm{out}}(x, y) = \mathrm{median}\left( \lbrace I_{\mathrm{pad}}(x + u, y + v) \mid -r \le u, v \le r \rbrace \right)
+   $$
+
+   - Với $k \le 3$ dùng mạng so sánh-hoán đổi (vectorized insertion sort); với $k \ge 5$ dùng `np.partition` (độ phức tạp `O(N)`) để đạt tốc độ cao mà vẫn khớp 100% kết quả OpenCV.
+
+   *Kết quả thực nghiệm:* Loại bỏ triệt để 100% các điểm nhiễu muối tiêu nhân tạo trên ma trận mẫu, chỉ số $\mathrm{MSE} = 0.0$, $\mathrm{PSNR} = 100.0\text{ dB}$ so với `cv2.medianBlur`.
 
 ### 2.3. Các chỉ số đo đạc đối chứng toán học
 * **Sai số toàn phương trung bình (Mean Squared Error - MSE):**
-  $$\text{MSE} = \frac{1}{M \cdot N} \sum_{x=0}^{M-1} \sum_{y=0}^{N-1} \left( I_{\text{cài đặt}}(x, y) - I_{\text{OpenCV}}(x, y) \right)^2$$
+
+  $$
+  \text{MSE} = \frac{1}{M \cdot N} \sum_{x=0}^{M-1} \sum_{y=0}^{N-1} \left( I_{\text{cài đặt}}(x, y) - I_{\text{OpenCV}}(x, y) \right)^2
+  $$
+
 * **Tỷ số tín hiệu cực đại trên nhiễu (Peak Signal-to-Noise Ratio - PSNR):**
-  $$\text{PSNR} = 10 \cdot \log_{10}\left( \frac{255^2}{\text{MSE}} \right) \quad (\text{dB})$$
+
+  $$
+  \text{PSNR} = 10 \cdot \log_{10}\left( \frac{255^2}{\text{MSE}} \right) \quad (\text{dB})
+  $$
+
 * **Chỉ số tương đồng vùng nhị phân (Intersection over Union - IoU):**
-  $$\text{IoU} = \frac{|A \cap B|}{|A \cup B|} = \frac{\sum (A \land B)}{\sum (A \lor B)}$$
+
+  $$
+  \text{IoU} = \frac{|A \cap B|}{|A \cup B|} = \frac{\sum (A \land B)}{\sum (A \lor B)}
+  $$
+
 * **Độ lệch ngưỡng Otsu ($\Delta T$):**
-  $$\Delta T = |T^*_{\text{scratch}} - T^*_{\text{OpenCV}}|$$
+
+  $$
+  \Delta T = |T_{\text{scratch}}^* - T_{\text{OpenCV}}^*|
+  $$
+
 * **Ngưỡng phân định vết tẩy xóa ($\Delta\tau$):**
-  $$\Delta\tau = \tau_{(1)} - \tau_{(2)} \ge 0.15$$
+
+  $$
+  \Delta\tau = \tau_{(1)} - \tau_{(2)} \ge 0.15
+  $$
 
 ---
 
