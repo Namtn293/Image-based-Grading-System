@@ -645,3 +645,113 @@ def detect_quad_from_hough_lines(
         return None
 
     return quad
+
+
+def detect_quad_candidates_from_hough_lines(
+    lines: List[Tuple[float, float]],
+    edge_image: np.ndarray,
+    img_shape: Tuple[int, int],
+    max_quads: int = 4,
+    angle_tolerance_deg: float = 20.0,
+    min_span_ratio: float = 0.35,
+    min_area_ratio: float = 0.20,
+    support_tolerance: float = 1.5,
+) -> List[np.ndarray]:
+    """Sinh tối đa ``max_quads`` tứ giác ứng viên khác biệt từ các cặp đường Hough mạnh nhất.
+
+    Hữu ích khi trên bàn chụp có thêm cạnh sổ/tờ giấy khác song song với mép phiếu: cặp đường
+    có tổng support cao nhất có thể bắt nhầm cạnh vật phụ, khi đó các cặp ứng viên tiếp theo
+    vẫn chứa đúng 4 cạnh của tờ phiếu để TV2 xác thực bằng Marker.
+    """
+    h, w = img_shape
+    if not lines:
+        return []
+
+    scored = score_lines_by_edge_support(lines, edge_image, tolerance=support_tolerance)
+    if len(scored) < 4:
+        return []
+
+    cos_tol = np.cos(np.deg2rad(angle_tolerance_deg))
+    vertical = [item for item in scored if abs(np.cos(item[2])) >= cos_tol][:8]
+    horizontal = [item for item in scored if abs(np.sin(item[2])) >= cos_tol][:8]
+    if len(vertical) < 2 or len(horizontal) < 2:
+        return []
+
+    def _offset(item: Tuple[int, float, float], axis: str) -> Optional[float]:
+        _, rho, theta = item
+        cos_v, sin_v = np.cos(theta), np.sin(theta)
+        if axis == "V":
+            return None if abs(cos_v) < 1e-9 else float((rho - (h * 0.5) * sin_v) / cos_v)
+        return None if abs(sin_v) < 1e-9 else float((rho - (w * 0.5) * cos_v) / sin_v)
+
+    def _top_pairs(family: List[Tuple[int, float, float]], axis: str, min_span: float, limit: int = 6):
+        offsets = [_offset(item, axis) for item in family]
+        raw_pairs = []
+        for i in range(len(family)):
+            if offsets[i] is None:
+                continue
+            for j in range(i + 1, len(family)):
+                if offsets[j] is None or abs(offsets[i] - offsets[j]) < min_span:
+                    continue
+                raw_pairs.append((family[i][0] + family[j][0], i, j, family[i], family[j]))
+        raw_pairs.sort(key=lambda x: x[0], reverse=True)
+        # Giới hạn mỗi đường tham gia tối đa 2 cặp để 1 cạnh bàn/sổ phụ không chiếm hết danh sách ứng viên
+        line_uses: dict = {}
+        selected = []
+        for total, i, j, li, lj in raw_pairs:
+            if line_uses.get(i, 0) >= 2 or line_uses.get(j, 0) >= 2:
+                continue
+            line_uses[i] = line_uses.get(i, 0) + 1
+            line_uses[j] = line_uses.get(j, 0) + 1
+            selected.append((total, li, lj))
+            if len(selected) >= limit:
+                break
+        return selected
+
+    v_pairs = _top_pairs(vertical, "V", min_span_ratio * w, limit=6)
+    h_pairs = _top_pairs(horizontal, "H", min_span_ratio * h, limit=6)
+    if not v_pairs or not h_pairs:
+        return []
+
+    combos = []
+    for vi, (vs, v1, v2) in enumerate(v_pairs):
+        for hi, (hs, h1, h2) in enumerate(h_pairs):
+            combos.append((vs + hs, vi, hi, v1, v2, h1, h2))
+    combos.sort(key=lambda x: x[0], reverse=True)
+
+    margin_x, margin_y = 0.03 * w, 0.03 * h
+    results: List[np.ndarray] = []
+    v_used: dict = {}
+    for _, vi, hi, v1, v2, h1, h2 in combos:
+        if v_used.get(vi, 0) >= 1:
+            continue
+        pts = []
+        ok = True
+        for vl in (v1, v2):
+            for hl in (h1, h2):
+                pt = intersect_lines_polar((vl[1], vl[2]), (hl[1], hl[2]))
+                if pt is None:
+                    ok = False
+                    break
+                pts.append(pt)
+            if not ok:
+                break
+        if not ok:
+            continue
+        quad = order_quad_corners(np.array(pts, dtype=np.float32))
+        xs, ys = quad[:, 0], quad[:, 1]
+        if xs.min() < -margin_x or xs.max() > w - 1 + margin_x:
+            continue
+        if ys.min() < -margin_y or ys.max() > h - 1 + margin_y:
+            continue
+        area = 0.5 * abs(np.dot(xs, np.roll(ys, -1)) - np.dot(ys, np.roll(xs, -1)))
+        if area / float(h * w) < min_area_ratio:
+            continue
+        if any(float(np.max(np.abs(quad - prev))) <= 8.0 for prev in results):
+            continue
+        v_used[vi] = v_used.get(vi, 0) + 1
+        results.append(quad)
+        if len(results) >= max_quads:
+            break
+
+    return results

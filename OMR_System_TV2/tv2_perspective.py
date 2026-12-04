@@ -18,6 +18,7 @@ from tv2 import (  # noqa: F401  (re-export)
     process_perspective_pipeline,
     quad_size,
     solve_homography_svd,
+    verify_corner_markers,
     warp_perspective_bilinear,
     warp_perspective_sheet,
 )

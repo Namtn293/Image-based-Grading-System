@@ -27,7 +27,7 @@ import sys
 import time
 import json
 from pathlib import Path
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, Iterator, List, Tuple, Optional
 
 import numpy as np
 
@@ -62,6 +62,7 @@ try:
         apply_parameter_space_nms,
         score_lines_by_edge_support,
         detect_quad_from_hough_lines,
+        detect_quad_candidates_from_hough_lines,
         detect_quad_from_boundary_scratch
     )
 except ImportError:
@@ -94,6 +95,7 @@ except ImportError:
         apply_parameter_space_nms,
         score_lines_by_edge_support,
         detect_quad_from_hough_lines,
+        detect_quad_candidates_from_hough_lines,
         detect_quad_from_boundary_scratch
     )
 
@@ -282,6 +284,171 @@ def detect_sheet_corners(
 
     # Không tìm thấy tứ giác hợp lệ, fallback về 4 góc ảnh
     return full_frame
+
+
+def _is_same_quad(q1: np.ndarray, q2: np.ndarray, tol: float = 5.0) -> bool:
+    """Kiểm tra 2 tứ giác có gần như trùng nhau (độ lệch cực đại <= tol px)."""
+    return bool(np.max(np.abs(np.asarray(q1, dtype=np.float32) - np.asarray(q2, dtype=np.float32))) <= tol)
+
+
+def _iter_opencv_quad_candidates(img: np.ndarray, gray: np.ndarray) -> Iterator[Tuple[np.ndarray, str]]:
+    """Sinh các ứng viên tứ giác bằng OpenCV (Canny + Contours + Otsu) cho nhánh đối chứng."""
+    import cv2
+
+    h, w = gray.shape[:2]
+    full_frame = np.array(
+        [[0.0, 0.0], [float(w - 1), 0.0], [float(w - 1), float(h - 1)], [0.0, float(h - 1)]],
+        dtype=np.float32,
+    )
+    yielded: List[np.ndarray] = []
+
+    def _emit_if_new(quad: np.ndarray) -> Optional[np.ndarray]:
+        q = order_quad_corners(np.asarray(quad, dtype=np.float32))
+        if _is_same_quad(q, full_frame):
+            return None
+        if any(_is_same_quad(q, prev) for prev in yielded):
+            return None
+        yielded.append(q)
+        return q
+
+    # 1. Đường biên Canny + findContours (kể cả khi mép ảnh có vật sáng như giấy bên cạnh)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edged = cv2.Canny(blurred, 30, 120)
+    contours, _ = cv2.findContours(edged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
+        if cv2.contourArea(c) <= 0.15 * (w * h):
+            continue
+        peri = cv2.arcLength(c, True)
+        found_pts = None
+        for eps in (0.02, 0.03, 0.015, 0.04, 0.05):
+            approx = cv2.approxPolyDP(c, eps * peri, True)
+            if len(approx) == 4:
+                found_pts = approx.reshape(4, 2).astype(np.float32)
+                break
+        if found_pts is None:
+            found_pts = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+        q = _emit_if_new(found_pts)
+        if q is not None:
+            yield q, "opencv_contour"
+
+    # 2. Dự phòng: phân ngưỡng Otsu + contour lớn nhất
+    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contours_o, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in sorted(contours_o, key=cv2.contourArea, reverse=True)[:3]:
+        if cv2.contourArea(c) <= 0.15 * (w * h):
+            continue
+        peri = cv2.arcLength(c, True)
+        found_pts = None
+        for eps in (0.02, 0.03, 0.015, 0.04, 0.05):
+            approx = cv2.approxPolyDP(c, eps * peri, True)
+            if len(approx) == 4:
+                found_pts = approx.reshape(4, 2).astype(np.float32)
+                break
+        if found_pts is None:
+            found_pts = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+        q = _emit_if_new(found_pts)
+        if q is not None:
+            yield q, "opencv_otsu"
+
+
+def detect_sheet_corner_candidates(
+    image: np.ndarray,
+    use_scratch: bool = True,
+    precomputed_gray: Optional[np.ndarray] = None,
+    precomputed_edges: Optional[np.ndarray] = None,
+) -> Iterator[Tuple[np.ndarray, str]]:
+    """Sinh lười (lazy generator) các bộ 4 góc ứng viên theo thứ tự ưu tiên.
+
+    Khác với :func:`detect_sheet_corners` (chỉ trả về 1 kết quả duy nhất và bỏ qua
+    Canny + Hough khi mép ảnh không tối đều cả 4 phía), hàm này dùng
+    ``_is_sheet_surrounded_by_dark_desk`` để **xếp thứ tự ưu tiên** chứ không chặn hẳn
+    nhánh Hough:
+      - Có nền tối bao quanh: ``hough`` -> ``otsu_hull`` -> ``full_frame``.
+      - Không có nền tối:     ``full_frame`` -> ``hough`` -> ``otsu_hull``.
+
+    Nhờ sinh lười (generator), ảnh phiếu phủ kín khung (DS-01/03/04/05) xác thực thành công
+    ngay ở ứng viên đầu tiên ``full_frame`` mà không tốn thời gian chạy Canny + Hough.
+
+    Yields:
+        Tuple ``(corners, method)`` với ``corners`` shape ``(4, 2)`` float32 theo thứ tự
+        ``[TL, TR, BR, BL]`` và ``method`` là tên phương pháp (``"hough"``, ``"otsu_hull"``,
+        ``"full_frame"``, ``"opencv_contour"``, ``"opencv_otsu"``).
+    """
+    img = np.asarray(image)
+    h, w = img.shape[:2]
+
+    if precomputed_gray is not None:
+        gray = np.asarray(precomputed_gray)
+    elif img.ndim == 3 and img.shape[2] >= 3:
+        gray = rgb_to_gray_scratch(img, is_bgr=True) if use_scratch else _cv_rgb_to_gray(img)
+    elif img.ndim == 3 and img.shape[2] == 1:
+        gray = img[:, :, 0]
+    else:
+        gray = img.copy()
+
+    full_frame = np.array([
+        [0.0, 0.0],
+        [float(w - 1), 0.0],
+        [float(w - 1), float(h - 1)],
+        [0.0, float(h - 1)]
+    ], dtype=np.float32)
+
+    dark_desk = _is_sheet_surrounded_by_dark_desk(gray)
+
+    if not use_scratch:
+        if not dark_desk:
+            yield full_frame.copy(), "full_frame"
+            yield from _iter_opencv_quad_candidates(img, gray)
+        else:
+            primary = _detect_sheet_corners_cv(img).astype(np.float32)
+            yielded_primary = False
+            if not _is_same_quad(primary, full_frame):
+                yield primary, "opencv_contour"
+                yielded_primary = True
+            for q, method in _iter_opencv_quad_candidates(img, gray):
+                if yielded_primary and _is_same_quad(q, primary):
+                    continue
+                yield q, method
+            yield full_frame.copy(), "full_frame"
+        return
+
+    def _scratch_quad_candidates() -> Iterator[Tuple[np.ndarray, str]]:
+        if precomputed_edges is not None:
+            edges = np.asarray(precomputed_edges)
+        else:
+            blurred = gaussian_blur_scratch(gray, kernel_size=5, sigma=1.4)
+            edges = canny_edge_detector(blurred, low_threshold=50.0, high_threshold=150.0, preblurred=True)
+
+        lines, _ = hough_lines_standard(
+            edges, rho_res=1.0, theta_res=np.pi / 180.0, threshold=80
+        )
+        emitted: List[np.ndarray] = []
+        quad_hough = detect_quad_from_hough_lines(lines, edges, (h, w))
+        if quad_hough is not None:
+            q0 = quad_hough.astype(np.float32)
+            emitted.append(q0)
+            yield q0, "hough"
+
+        for q_alt in detect_quad_candidates_from_hough_lines(lines, edges, (h, w), max_quads=4):
+            q_f = q_alt.astype(np.float32)
+            if not any(_is_same_quad(q_f, prev) for prev in emitted):
+                emitted.append(q_f)
+                yield q_f, "hough"
+
+        threshold = otsu_threshold_scratch(gray)
+        binary = ((gray > threshold).astype(np.uint8)) * 255
+        quad_otsu = detect_quad_from_boundary_scratch(binary, (h, w))
+        if quad_otsu is not None:
+            q_otsu = quad_otsu.astype(np.float32)
+            if not any(_is_same_quad(q_otsu, prev) for prev in emitted):
+                yield q_otsu, "otsu_hull"
+
+    if dark_desk:
+        yield from _scratch_quad_candidates()
+        yield full_frame.copy(), "full_frame"
+    else:
+        yield full_frame.copy(), "full_frame"
+        yield from _scratch_quad_candidates()
 
 def _cv_rgb_to_gray(image: np.ndarray) -> np.ndarray:
     """Hàm phụ trợ gọi OpenCV chuyển mức xám (chỉ dùng trong chế độ đối chứng)."""

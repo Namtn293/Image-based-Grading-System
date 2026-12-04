@@ -397,23 +397,26 @@ class TestTV4Algorithms(unittest.TestCase):
             res_bgra = pipe.process_sheet(bgra, "BGRA_INPUT")
             self.assertEqual(res_bgra["grading_result"]["score_10"], 8.5)
 
-        # All black sheet -> all questions blank
+        # All black image (no sheet) -> REJECTED, no grading
         black = np.zeros((1000, 800, 3), dtype=np.uint8)
         res_black = pipe.process_sheet(black, "BLACK_SHEET")
-        self.assertEqual(res_black["grading_result"]["score_10"], 0.0)
-        self.assertEqual(res_black["grading_result"]["blank_count"], 20)
+        self.assertEqual(res_black["status"], "REJECTED")
+        self.assertIsNone(res_black["grading_result"]["score_10"])
+        self.assertEqual(res_black["grading_result"]["details"], [])
 
-        # All white sheet -> all questions blank
+        # All white image (no sheet) -> REJECTED, no grading
         white = np.full((1000, 800, 3), 255, dtype=np.uint8)
         res_white = pipe.process_sheet(white, "WHITE_SHEET")
-        self.assertEqual(res_white["grading_result"]["score_10"], 0.0)
-        self.assertEqual(res_white["grading_result"]["blank_count"], 20)
+        self.assertEqual(res_white["status"], "REJECTED")
+        self.assertIsNone(res_white["grading_result"]["score_10"])
+        self.assertEqual(res_white["grading_result"]["details"], [])
 
-        # Pure random noise -> does not crash
+        # Pure random noise (no sheet) -> REJECTED without crashing
         np.random.seed(99)
         noise = np.random.randint(0, 256, (1000, 800, 3), dtype=np.uint8)
         res_noise = pipe.process_sheet(noise, "NOISE_SHEET")
-        self.assertIn("score_10", res_noise["grading_result"])
+        self.assertEqual(res_noise["status"], "REJECTED")
+        self.assertIsNone(res_noise["grading_result"]["score_10"])
 
     def test_pipeline_opencv_mode_equivalence(self):
         """Verify pipeline OpenCV mode (use_scratch_mode=False) runs cleanly and matches scores."""
@@ -703,6 +706,76 @@ class TestTV4Algorithms(unittest.TestCase):
             self.assertEqual(res_fb["grading_result"]["score_10"], 8.5)
         finally:
             pc.TV3SegmentationPipeline = orig_cls
+
+    def test_wood_desk_with_bright_right_edge_still_grades_accurately(self):
+        """Reproduce real-photo bug: sheet on wood desk with bright white paper on right edge."""
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        key_path = os.path.join(base_dir, "data", "answer_key.csv")
+        s1_path = os.path.join(base_dir, "data", "samples", "01_B21DCCN001_Chuan.png")
+        sheet = cv2.imread(s1_path)
+        self.assertIsNotNone(sheet)
+
+        # Build landscape desk (840x1120) with textured wood background + bright white paper strip on right edge
+        rng = np.random.default_rng(7)
+        canvas = np.clip(82 + rng.normal(0, 6, (840, 1120, 3)), 0, 255).astype(np.uint8)
+        canvas[:, :, 2] = np.clip(canvas[:, :, 2].astype(int) + 25, 0, 255).astype(np.uint8)
+        canvas[:, 1030:1120] = 235  # bright paper at right border that previously broke dark-desk gate
+
+        # Place resized sheet (560x700) in the center of the desk
+        sh_resized = cv2.resize(sheet, (560, 700), interpolation=cv2.INTER_AREA)
+        canvas[70:770, 260:820] = sh_resized
+
+        pipe = OMRPipeline(key_path)
+        for use_sc in (True, False):
+            res = pipe.process_sheet(canvas, f"DESK_BRIGHT_{use_sc}", use_scratch_mode=use_sc)
+            self.assertEqual(res["status"], "GRADED", f"Failed on wood desk (use_scratch={use_sc}): {res.get('reject_reason')}")
+            self.assertFalse(res["rejected"])
+            self.assertEqual(res["grading_result"]["score_10"], 8.5)
+
+    def test_reject_when_no_sheet_or_missing_two_markers_and_excel_export(self):
+        """Verify pipeline rejects desk-only / missing-2-marker images and accepts 3/4 markers, and Excel handles rejected rows."""
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        key_path = os.path.join(base_dir, "data", "answer_key.csv")
+        s1_path = os.path.join(base_dir, "data", "samples", "01_B21DCCN001_Chuan.png")
+        sheet = cv2.imread(s1_path)
+        pipe = OMRPipeline(key_path)
+
+        # 1. Desk-only image -> REJECTED
+        rng = np.random.default_rng(99)
+        desk_only = np.clip(90 + rng.normal(0, 10, (800, 1000, 3)), 0, 255).astype(np.uint8)
+        res_desk = pipe.process_sheet(desk_only, "NO_SHEET", use_scratch_mode=True)
+        self.assertEqual(res_desk["status"], "REJECTED")
+        self.assertTrue(res_desk["rejected"])
+        self.assertIsNone(res_desk["grading_result"]["score_10"])
+        self.assertEqual(res_desk["grading_result"]["details"], [])
+
+        # 2. 2 markers erased -> REJECTED
+        missing_2 = sheet.copy()
+        missing_2[65:105, 40:80] = 245    # erase TL
+        missing_2[900:940, 720:760] = 245  # erase BR
+        res_m2 = pipe.process_sheet(missing_2, "MISSING_2", use_scratch_mode=True)
+        self.assertEqual(res_m2["status"], "REJECTED")
+        self.assertIsNone(res_m2["grading_result"]["score_10"])
+
+        # 3. 1 marker erased -> still GRADED (3/4 rule)
+        missing_1 = sheet.copy()
+        missing_1[900:940, 40:80] = 245  # erase BL only
+        res_m1 = pipe.process_sheet(missing_1, "MISSING_1", use_scratch_mode=True)
+        self.assertEqual(res_m1["status"], "GRADED")
+        self.assertEqual(res_m1["grading_result"]["score_10"], 8.5)
+
+        # 4. Excel export with mixed GRADED + REJECTED batch succeeds cleanly
+        import io
+        import openpyxl
+        buf = io.BytesIO()
+        OMRGrader.generate_excel_report([res_m1["grading_result"], res_desk["grading_result"]], buf)
+        buf.seek(0)
+        wb = openpyxl.load_workbook(buf)
+        ws1 = wb["Bang_Diem_Tong_Hop"]
+        # Row 2 = GRADED (8.5), Row 3 = REJECTED (empty score, status contains "Trả lại")
+        self.assertEqual(ws1.cell(row=2, column=3).value, 8.5)
+        self.assertIn(ws1.cell(row=3, column=3).value, (None, ""))
+        self.assertIn("Trả lại", str(ws1.cell(row=3, column=9).value))
 
 
 if __name__ == "__main__":

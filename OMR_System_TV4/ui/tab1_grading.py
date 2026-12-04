@@ -205,7 +205,13 @@ def render_tab1(
         results_list = st.session_state.tab1_processed_items
 
         if len(results_list) > 1:
-            st.success(f"Đã hoàn tất chấm hàng loạt {len(results_list)} bài thi.")
+            rejected_items = [r for r in results_list if r.get("rejected") or r.get("status") == "REJECTED"]
+            graded_cnt = len(results_list) - len(rejected_items)
+            st.success(f"Đã xử lý hàng loạt {len(results_list)} bài thi (Đã chấm: {graded_cnt} | Trả lại: {len(rejected_items)}).")
+            if rejected_items:
+                st.error(
+                    f"Trả lại {len(rejected_items)}/{len(results_list)} bài thi do không nhận diện được 4 góc phiếu (không chấm điểm)."
+                )
             sheet_warnings = [r for r in results_list if r.get("sheet_warning")]
             fb_warnings = [r for r in results_list if r.get("fallback_warning")]
             orient_warnings = [r for r in results_list if r.get("orientation_warning") and "Cảnh báo" in r["orientation_warning"]]
@@ -224,30 +230,47 @@ def render_tab1(
             summary_rows = []
             for r in results_list:
                 g = r["grading_result"]
-                row_data = {
-                    "Mã Sinh Viên": g["student_id"],
-                    "Điểm Số (Hệ 10)": g["score_10"],
-                    "Số Câu Đúng": g["correct_count"],
-                    "Số Câu Sai": g["incorrect_count"],
-                    "Bỏ Trống": g["blank_count"],
-                    "Phạm Quy (>1 ô)": g["multiple_count"],
-                    "Thời gian xử lý (ms)": f"{r['latencies']['total_pipeline_ms']:.1f}"
-                }
-                warn_tags = []
-                if r.get("sheet_warning"):
-                    warn_tags.append("Lệch số câu đề thi")
-                if r.get("fallback_warning"):
-                    warn_tags.append("Fallback OpenCV")
-                if r.get("orientation_warning") and "Cảnh báo" in r["orientation_warning"]:
-                    warn_tags.append("Không rõ Anchor NCC")
-                if warn_tags:
-                    row_data["Cảnh báo"] = " | ".join(warn_tags)
-                elif r.get("warning"):
-                    row_data["Cảnh báo"] = r["warning"]
+                is_rej = bool(r.get("rejected") or r.get("status") == "REJECTED" or g.get("score_10") is None)
+                if is_rej:
+                    row_data = {
+                        "Mã Sinh Viên": g["student_id"],
+                        "Trạng Thái": "Trả lại – không chấm",
+                        "Điểm Số (Hệ 10)": "—",
+                        "Số Câu Đúng": "—",
+                        "Số Câu Sai": "—",
+                        "Bỏ Trống": "—",
+                        "Phạm Quy (>1 ô)": "—",
+                        "Thời gian xử lý (ms)": f"{r['latencies']['total_pipeline_ms']:.1f}",
+                        "Cảnh báo": r.get("reject_reason") or "Không nhận diện được 4 góc phiếu",
+                    }
+                else:
+                    row_data = {
+                        "Mã Sinh Viên": g["student_id"],
+                        "Trạng Thái": "Đã chấm",
+                        "Điểm Số (Hệ 10)": g["score_10"],
+                        "Số Câu Đúng": g["correct_count"],
+                        "Số Câu Sai": g["incorrect_count"],
+                        "Bỏ Trống": g["blank_count"],
+                        "Phạm Quy (>1 ô)": g["multiple_count"],
+                        "Thời gian xử lý (ms)": f"{r['latencies']['total_pipeline_ms']:.1f}"
+                    }
+                    warn_tags = []
+                    if r.get("sheet_warning"):
+                        warn_tags.append("Lệch số câu đề thi")
+                    if r.get("fallback_warning"):
+                        warn_tags.append("Fallback OpenCV")
+                    if r.get("orientation_warning") and "Cảnh báo" in r["orientation_warning"]:
+                        warn_tags.append("Không rõ Anchor NCC")
+                    if warn_tags:
+                        row_data["Cảnh báo"] = " | ".join(warn_tags)
+                    elif r.get("warning"):
+                        row_data["Cảnh báo"] = r["warning"]
                 summary_rows.append(row_data)
             st.dataframe(pd.DataFrame(summary_rows), use_container_width=True)
 
             def _fmt_student(i: int) -> str:
+                if results_list[i].get("rejected") or results_list[i].get("status") == "REJECTED":
+                    return f"{results_list[i]['student_id']} — Trả lại – không chấm"
                 tags = []
                 if results_list[i].get("sheet_warning"):
                     tags.append(" [Lệch đề]")
@@ -269,159 +292,201 @@ def render_tab1(
             selected_idx = 0
 
         gr = active_res["grading_result"]
+        is_active_rejected = bool(active_res.get("rejected") or active_res.get("status") == "REJECTED" or gr.get("score_10") is None)
 
-        sheet_w = active_res.get("sheet_warning")
-        fb_w = active_res.get("fallback_warning")
-        orient_w = active_res.get("orientation_warning")
-        if sheet_w:
-            st.error(sheet_w)
-        if fb_w:
-            st.warning(fb_w)
-        if orient_w:
-            if "Cảnh báo" in orient_w:
-                st.warning(orient_w)
-            else:
-                st.info(orient_w)
-        if not sheet_w and not fb_w and not orient_w and active_res.get("warning"):
-            st.error(active_res["warning"])
-
-        st.caption(
-            f"Chế độ thực thi: {active_res.get('mode', 'Scratch (NumPy)')} | "
-            f"Góc xoay hiệu chỉnh (NCC): {active_res.get('detected_angle', 0)}° | "
-            f"Tổng thời gian: {active_res['latencies']['total_pipeline_ms']:.1f} ms"
-        )
-
-        # 5 Metric Cards
-        st.write("")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Điểm số (Hệ 10)", f"{gr['score_10']:.1f}", delta=f"{gr['correct_count']}/{gr['total_questions']} câu")
-        m2.metric("Số câu đúng", gr["correct_count"])
-        m3.metric("Số câu sai", gr["incorrect_count"])
-        m4.metric("Bỏ trống", gr["blank_count"])
-        m5.metric("Phạm quy (>1 ô)", gr["multiple_count"])
-
-        # 3-Column Visual Progression Cards
-        st.write("")
-        img_c1, img_c2, img_c3 = st.columns(3)
-        with img_c1:
-            st.markdown("""
-            <div class="stage-card">
-                <div class="stage-header">
-                    <span class="stage-title">1. Ảnh Gốc Đầu Vào</span>
-                    <span class="stage-pill stage-pill-1">Input</span>
+        if is_active_rejected:
+            st.error(
+                f"TRẢ LẠI PHIẾU – KHÔNG CHẤM ĐIỂM: {active_res.get('reject_reason') or gr.get('reject_reason') or 'Không nhận diện được 4 góc phiếu.'}"
+            )
+            st.caption(
+                f"Chế độ thực thi: {active_res.get('mode', 'Scratch (NumPy)')} | "
+                f"Marker 4 góc phát hiện: {active_res.get('corner_marker_count', 0)}/4 | "
+                f"Tổng thời gian: {active_res['latencies']['total_pipeline_ms']:.1f} ms"
+            )
+            st.write("")
+            rej_c1, rej_c2 = st.columns(2)
+            with rej_c1:
+                st.markdown("""
+                <div class="stage-card">
+                    <div class="stage-header">
+                        <span class="stage-title">1. Ảnh Gốc Đầu Vào</span>
+                        <span class="stage-pill stage-pill-1">Input</span>
+                    </div>
                 </div>
-            </div>
-            """, unsafe_allow_html=True)
-            st.image(cv2.cvtColor(active_res["raw_bgr"], cv2.COLOR_BGR2RGB), caption="Ảnh gốc trước khi xử lý", use_container_width=True)
-        with img_c2:
-            st.markdown("""
-            <div class="stage-card">
-                <div class="stage-header">
-                    <span class="stage-title">2. Sau Nắn Phẳng & Lọc</span>
-                    <span class="stage-pill stage-pill-2">Processed</span>
+                """, unsafe_allow_html=True)
+                st.image(cv2.cvtColor(active_res["raw_bgr"], cv2.COLOR_BGR2RGB), caption="Ảnh gốc trước khi xử lý", use_container_width=True)
+            with rej_c2:
+                st.markdown("""
+                <div class="stage-card">
+                    <div class="stage-header">
+                        <span class="stage-title">2. Kết Quả Xác Thực 4 Góc (Trả Lại)</span>
+                        <span class="stage-pill stage-pill-3">Rejected</span>
+                    </div>
                 </div>
-            </div>
-            """, unsafe_allow_html=True)
-            st.image(active_res["warped_gray"], caption="Đã lọc nhiễu, cân bằng sáng & nắn phẳng", use_container_width=True, channels="GRAY")
-        with img_c3:
-            st.markdown("""
-            <div class="stage-card">
-                <div class="stage-header">
-                    <span class="stage-title">3. Kết Quả Chấm Điểm</span>
-                    <span class="stage-pill stage-pill-3">Annotated</span>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-            st.image(
-                cv2.cvtColor(active_res["annotated_image"], cv2.COLOR_BGR2RGB),
-                caption="Xanh: Đúng | Đỏ: Sai | Cam: Bỏ trống / Phạm quy / Tẩy xóa",
-                use_container_width=True
+                """, unsafe_allow_html=True)
+                st.image(
+                    cv2.cvtColor(active_res["annotated_image"], cv2.COLOR_BGR2RGB),
+                    caption="Các khung cam (nếu có) là bộ 4 góc đã thử nhưng không tìm đủ >= 3/4 Marker",
+                    use_container_width=True
+                )
+            cm_scores = active_res.get("corner_marker_scores") or {}
+            if cm_scores:
+                st.markdown("##### Điểm Xác Thực Marker Tại 4 Góc (Ngưỡng đạt ≥ 0.65, cần ≥ 3/4 góc)")
+                st.table(pd.DataFrame([{"Góc": k, "Điểm NCC": f"{v:.4f}", "Đạt": "Có" if v >= 0.65 else "Không"} for k, v in cm_scores.items()]))
+        else:
+            sheet_w = active_res.get("sheet_warning")
+            fb_w = active_res.get("fallback_warning")
+            orient_w = active_res.get("orientation_warning")
+            if sheet_w:
+                st.error(sheet_w)
+            if fb_w:
+                st.warning(fb_w)
+            if orient_w:
+                if "Cảnh báo" in orient_w:
+                    st.warning(orient_w)
+                else:
+                    st.info(orient_w)
+            if not sheet_w and not fb_w and not orient_w and active_res.get("warning"):
+                st.error(active_res["warning"])
+
+            st.caption(
+                f"Chế độ thực thi: {active_res.get('mode', 'Scratch (NumPy)')} | "
+                f"Phương pháp 4 góc: {active_res.get('corner_method', 'auto')} ({active_res.get('corner_marker_count', 4)}/4 Marker) | "
+                f"Góc xoay hiệu chỉnh (NCC): {active_res.get('detected_angle', 0)}° | "
+                f"Tổng thời gian: {active_res['latencies']['total_pipeline_ms']:.1f} ms"
             )
 
-        # Detailed Question & Fill Ratio Table
-        st.write("")
-        st.markdown("##### Bảng Chi Tiết Từng Câu & Tỷ Lệ Tô Đậm (Fill Ratio A, B, C, D)")
-        ratios = active_res["fill_ratios"]
-        detail_rows = []
-        for d in gr["details"]:
-            q = d["question"]
-            r_q = ratios.get(q, {"A": 0.0, "B": 0.0, "C": 0.0, "D": 0.0})
-            stt_str = d["status"]
-            if d.get("is_erased"):
-                stt_str = f"{d['status']} (Tẩy xóa Δτ)"
-            detail_rows.append({
-                "Câu": f"Câu {q:02d}",
-                "SV Chọn": d["student_ans"],
-                "Đáp Án Chuẩn": d["correct_ans"],
-                "Trạng Thái": stt_str,
-                "Kết Quả": "Đúng" if d["is_correct"] else "Sai / Lỗi",
-                "Fill A": f"{r_q.get('A', 0.0):.3f}",
-                "Fill B": f"{r_q.get('B', 0.0):.3f}",
-                "Fill C": f"{r_q.get('C', 0.0):.3f}",
-                "Fill D": f"{r_q.get('D', 0.0):.3f}",
-                "Ghi Chú": d.get("warning", "")
-            })
-        st.dataframe(pd.DataFrame(detail_rows), use_container_width=True, height=260)
+            # 5 Metric Cards
+            st.write("")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Điểm số (Hệ 10)", f"{gr['score_10']:.1f}", delta=f"{gr['correct_count']}/{gr['total_questions']} câu")
+            m2.metric("Số câu đúng", gr["correct_count"])
+            m3.metric("Số câu sai", gr["incorrect_count"])
+            m4.metric("Bỏ trống", gr["blank_count"])
+            m5.metric("Phạm quy (>1 ô)", gr["multiple_count"])
 
-        # Human-in-the-loop manual review / override
-        with st.expander("Kiểm duyệt & Phúc khảo thủ công (Human-in-the-Loop Override)"):
-            st.caption("Nếu bài thi bị mờ hoặc tẩy xóa dẫn đến cảnh báo BLANK / MULTIPLE hoặc vết tẩy xóa Δτ, giám thị có thể xác nhận lại đáp án tại đây:")
-            erased_qs = [d["question"] for d in gr["details"] if d.get("is_erased")]
-            if erased_qs:
-                st.info(f"Lưu ý: Câu {', '.join(str(q) for q in erased_qs)} có vết tẩy xóa đã được thuật toán tự động giải mã theo luật chênh lệch độ đậm Δτ ≥ 0.15.")
-            ov_col1, ov_col2, ov_col3 = st.columns([2, 2, 1], vertical_alignment="bottom")
-            q_choices = [d["question"] for d in gr["details"]] or list(range(1, gr["total_questions"] + 1))
-            with ov_col1:
-                q_to_edit = st.selectbox("Chọn câu hỏi cần chỉnh sửa:", q_choices, key="tab1_override_q")
-            curr_det = next((d for d in gr["details"] if d["question"] == q_to_edit), None)
-            curr_choice = curr_det["student_ans"] if curr_det else "BLANK"
-            opt_choices = ["A", "B", "C", "D", "BLANK", "MULTIPLE"]
-            curr_idx = opt_choices.index(curr_choice) if curr_choice in opt_choices else 0
-            with ov_col2:
-                new_opt = st.selectbox(
-                    f"Đáp án xác nhận lại (Hiện tại: {curr_choice}):",
-                    opt_choices,
-                    index=curr_idx,
-                    key=f"tab1_override_opt_{selected_idx}_{q_to_edit}"
+            # 3-Column Visual Progression Cards
+            st.write("")
+            img_c1, img_c2, img_c3 = st.columns(3)
+            with img_c1:
+                st.markdown("""
+                <div class="stage-card">
+                    <div class="stage-header">
+                        <span class="stage-title">1. Ảnh Gốc Đầu Vào</span>
+                        <span class="stage-pill stage-pill-1">Input</span>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.image(cv2.cvtColor(active_res["raw_bgr"], cv2.COLOR_BGR2RGB), caption="Ảnh gốc trước khi xử lý", use_container_width=True)
+            with img_c2:
+                st.markdown("""
+                <div class="stage-card">
+                    <div class="stage-header">
+                        <span class="stage-title">2. Sau Nắn Phẳng & Lọc</span>
+                        <span class="stage-pill stage-pill-2">Processed</span>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.image(active_res["warped_gray"], caption="Đã lọc nhiễu, cân bằng sáng & nắn phẳng", use_container_width=True, channels="GRAY")
+            with img_c3:
+                st.markdown("""
+                <div class="stage-card">
+                    <div class="stage-header">
+                        <span class="stage-title">3. Kết Quả Chấm Điểm</span>
+                        <span class="stage-pill stage-pill-3">Annotated</span>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                st.image(
+                    cv2.cvtColor(active_res["annotated_image"], cv2.COLOR_BGR2RGB),
+                    caption="Xanh: Đúng | Đỏ: Sai | Cam: Bỏ trống / Phạm quy / Tẩy xóa",
+                    use_container_width=True
                 )
-            with ov_col3:
-                if st.button("Cập Nhật", use_container_width=True, key="tab1_override_btn"):
-                    current_ans_map = {d["question"]: d["student_ans"] for d in gr["details"]}
-                    current_ans_map[q_to_edit] = new_opt
-                    erased_map = dict(active_res.get("erased_questions") or {})
-                    erased_map.pop(q_to_edit, None)
-                    updated_gr = pipeline.grader.grade_student(
-                        gr["student_id"],
-                        current_ans_map,
-                        erased_questions=erased_map
+
+            # Detailed Question & Fill Ratio Table
+            st.write("")
+            st.markdown("##### Bảng Chi Tiết Từng Câu & Tỷ Lệ Tô Đậm (Fill Ratio A, B, C, D)")
+            ratios = active_res["fill_ratios"]
+            detail_rows = []
+            for d in gr["details"]:
+                q = d["question"]
+                r_q = ratios.get(q, {"A": 0.0, "B": 0.0, "C": 0.0, "D": 0.0})
+                stt_str = d["status"]
+                if d.get("is_erased"):
+                    stt_str = f"{d['status']} (Tẩy xóa Δτ)"
+                detail_rows.append({
+                    "Câu": f"Câu {q:02d}",
+                    "SV Chọn": d["student_ans"],
+                    "Đáp Án Chuẩn": d["correct_ans"],
+                    "Trạng Thái": stt_str,
+                    "Kết Quả": "Đúng" if d["is_correct"] else "Sai / Lỗi",
+                    "Fill A": f"{r_q.get('A', 0.0):.3f}",
+                    "Fill B": f"{r_q.get('B', 0.0):.3f}",
+                    "Fill C": f"{r_q.get('C', 0.0):.3f}",
+                    "Fill D": f"{r_q.get('D', 0.0):.3f}",
+                    "Ghi Chú": d.get("warning", "")
+                })
+            st.dataframe(pd.DataFrame(detail_rows), use_container_width=True, height=260)
+
+            # Human-in-the-loop manual review / override
+            with st.expander("Kiểm duyệt & Phúc khảo thủ công (Human-in-the-Loop Override)"):
+                st.caption("Nếu bài thi bị mờ hoặc tẩy xóa dẫn đến cảnh báo BLANK / MULTIPLE hoặc vết tẩy xóa Δτ, giám thị có thể xác nhận lại đáp án tại đây:")
+                erased_qs = [d["question"] for d in gr["details"] if d.get("is_erased")]
+                if erased_qs:
+                    st.info(f"Lưu ý: Câu {', '.join(str(q) for q in erased_qs)} có vết tẩy xóa đã được thuật toán tự động giải mã theo luật chênh lệch độ đậm Δτ ≥ 0.15.")
+                ov_col1, ov_col2, ov_col3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+                q_choices = [d["question"] for d in gr["details"]] or list(range(1, gr["total_questions"] + 1))
+                with ov_col1:
+                    q_to_edit = st.selectbox("Chọn câu hỏi cần chỉnh sửa:", q_choices, key="tab1_override_q")
+                curr_det = next((d for d in gr["details"] if d["question"] == q_to_edit), None)
+                curr_choice = curr_det["student_ans"] if curr_det else "BLANK"
+                opt_choices = ["A", "B", "C", "D", "BLANK", "MULTIPLE"]
+                curr_idx = opt_choices.index(curr_choice) if curr_choice in opt_choices else 0
+                with ov_col2:
+                    new_opt = st.selectbox(
+                        f"Đáp án xác nhận lại (Hiện tại: {curr_choice}):",
+                        opt_choices,
+                        index=curr_idx,
+                        key=f"tab1_override_opt_{selected_idx}_{q_to_edit}"
                     )
-                    if active_res.get("warning"):
-                        updated_gr["warning"] = active_res["warning"]
-                        updated_gr["detected_sheet_questions"] = active_res.get("detected_questions")
-                    if active_res.get("sheet_warning"):
-                        updated_gr["sheet_warning"] = active_res["sheet_warning"]
-                    if active_res.get("fallback_warning"):
-                        updated_gr["fallback_warning"] = active_res["fallback_warning"]
-                    if active_res.get("orientation_warning"):
-                        updated_gr["orientation_warning"] = active_res["orientation_warning"]
-                    vis_base = cv2.cvtColor(active_res["warped_gray"], cv2.COLOR_GRAY2BGR)
-                    updated_img = pipeline._annotate_sheet_results(
-                        vis_base,
-                        updated_gr,
-                        ratios,
-                        fill_thresh,
-                        question_grid=active_res.get("question_grid"),
-                        bubble_radius=active_res.get("bubble_radius"),
-                        warning=active_res.get("warning"),
-                        detected_questions=active_res.get("detected_questions")
-                    )
-                    st.session_state.tab1_processed_items[selected_idx]["erased_questions"] = erased_map
-                    st.session_state.tab1_processed_items[selected_idx]["grading_result"] = updated_gr
-                    st.session_state.tab1_processed_items[selected_idx]["annotated_image"] = updated_img
-                    st.session_state.graded_batch_results = [
-                        item["grading_result"] for item in st.session_state.tab1_processed_items
-                    ]
-                    st.rerun()
+                with ov_col3:
+                    if st.button("Cập Nhật", use_container_width=True, key="tab1_override_btn"):
+                        current_ans_map = {d["question"]: d["student_ans"] for d in gr["details"]}
+                        current_ans_map[q_to_edit] = new_opt
+                        erased_map = dict(active_res.get("erased_questions") or {})
+                        erased_map.pop(q_to_edit, None)
+                        updated_gr = pipeline.grader.grade_student(
+                            gr["student_id"],
+                            current_ans_map,
+                            erased_questions=erased_map
+                        )
+                        if active_res.get("warning"):
+                            updated_gr["warning"] = active_res["warning"]
+                            updated_gr["detected_sheet_questions"] = active_res.get("detected_questions")
+                        if active_res.get("sheet_warning"):
+                            updated_gr["sheet_warning"] = active_res["sheet_warning"]
+                        if active_res.get("fallback_warning"):
+                            updated_gr["fallback_warning"] = active_res["fallback_warning"]
+                        if active_res.get("orientation_warning"):
+                            updated_gr["orientation_warning"] = active_res["orientation_warning"]
+                        vis_base = cv2.cvtColor(active_res["warped_gray"], cv2.COLOR_GRAY2BGR)
+                        updated_img = pipeline._annotate_sheet_results(
+                            vis_base,
+                            updated_gr,
+                            ratios,
+                            fill_thresh,
+                            question_grid=active_res.get("question_grid"),
+                            bubble_radius=active_res.get("bubble_radius"),
+                            warning=active_res.get("warning"),
+                            detected_questions=active_res.get("detected_questions")
+                        )
+                        st.session_state.tab1_processed_items[selected_idx]["erased_questions"] = erased_map
+                        st.session_state.tab1_processed_items[selected_idx]["grading_result"] = updated_gr
+                        st.session_state.tab1_processed_items[selected_idx]["annotated_image"] = updated_img
+                        st.session_state.graded_batch_results = [
+                            item["grading_result"] for item in st.session_state.tab1_processed_items
+                        ]
+                        st.rerun()
 
         with st.expander("Phân rã thời gian xử lý từng giai đoạn (Latency Breakdown)"):
             lat_df = pd.DataFrame([active_res["latencies"]]).T

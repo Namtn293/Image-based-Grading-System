@@ -110,17 +110,55 @@ def render_tab4(samples_dir: str, default_key_path: str):
                     st.rerun()
             batch = actual_batch
 
-    total_st = len(batch)
-    if total_st == 0:
+    if len(batch) == 0:
         st.warning("Chưa có dữ liệu bài thi để thống kê. Vui lòng chấm bài tại Tab 1 hoặc bật Mock Data.")
         return
 
-    sample_scores = np.array([r["score_10"] for r in batch])
-    q_keys = sorted({d["question"] for r in batch for d in r["details"]})
+    rejected_batch = [
+        r for r in batch
+        if r.get("rejected") or r.get("status") == "REJECTED" or r.get("score_10") is None
+    ]
+    graded_batch = [
+        r for r in batch
+        if not (r.get("rejected") or r.get("status") == "REJECTED" or r.get("score_10") is None)
+    ]
+
+    if rejected_batch:
+        st.error(
+            f"Có {len(rejected_batch)}/{len(batch)} bài thi bị trả lại (không nhận diện được 4 góc phiếu). "
+            "Các bài này đã được loại khỏi phổ điểm và tỷ lệ đúng."
+        )
+        with st.expander(f"Danh Sách Phiếu Bị Trả Lại ({len(rejected_batch)} bài)", expanded=True):
+            rej_rows = [
+                {
+                    "Mã Sinh Viên": r.get("student_id", "N/A"),
+                    "Trạng Thái": "Trả lại – không chấm",
+                    "Lý Do": r.get("reject_reason") or r.get("warning") or "Không nhận diện được 4 góc phiếu",
+                }
+                for r in rejected_batch
+            ]
+            st.dataframe(pd.DataFrame(rej_rows), use_container_width=True)
+
+    total_st = len(graded_batch)
+    if total_st == 0:
+        st.warning("Không có bài thi nào được chấm hợp lệ để vẽ phổ điểm.")
+        excel_buf = io.BytesIO()
+        OMRGrader.generate_excel_report(batch, excel_buf)
+        st.download_button(
+            label=f"Tải Báo Cáo ({len(batch)} Sinh Viên) (.xlsx)",
+            data=excel_buf.getvalue(),
+            file_name="Bao_Cao_Thong_Ke_OMR.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
+        return
+
+    sample_scores = np.array([r["score_10"] for r in graded_batch], dtype=np.float64)
+    q_keys = sorted({d["question"] for r in graded_batch for d in r.get("details", [])})
     q_labels = [f"Q{qk:02d}" for qk in q_keys]
     q_rates = []
     for qk in q_keys:
-        cor = sum(1 for r in batch if any(d["question"] == qk and d["is_correct"] for d in r["details"]))
+        cor = sum(1 for r in graded_batch if any(d["question"] == qk and d["is_correct"] for d in r.get("details", [])))
         q_rates.append(round((cor / total_st) * 100.0, 1))
 
     # KPI Summary Cards
@@ -229,7 +267,7 @@ def render_tab4(samples_dir: str, default_key_path: str):
 
     # Anomaly & Proctor Warning Attention List (Kế hoạch mục 9)
     anomaly_sheets = []
-    for r in batch:
+    for r in graded_batch:
         sid = r.get("student_id", "N/A")
         det = r.get("details", [])
         erased_qs = [d["question"] for d in det if d.get("is_erased")]

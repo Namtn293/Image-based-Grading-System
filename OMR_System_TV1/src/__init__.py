@@ -39,6 +39,7 @@ from .tv1_hough import (
 
 from .tv1_preprocessing import (
     detect_sheet_corners,
+    detect_sheet_corner_candidates,
     process_preprocessing_pipeline,
     run_unit_benchmarks,
     calculate_mse,
@@ -74,6 +75,7 @@ __all__ = [
     "detect_quad_from_hough_lines",
     "detect_quad_from_boundary_scratch",
     "detect_sheet_corners",
+    "detect_sheet_corner_candidates",
     "process_preprocessing_pipeline",
     "run_unit_benchmarks",
     "calculate_mse",

@@ -8,7 +8,12 @@ from .config import PerspectiveConfig
 from .geometry import destination_corners, order_corners, quad_size
 from .homography import build_dlt_matrix, solve_homography_svd
 from .pipeline import process_perspective_pipeline, warp_perspective_sheet
-from .registration import corners_for_angle, detect_markers_and_correct_rotation, to_gray
+from .registration import (
+    corners_for_angle,
+    detect_markers_and_correct_rotation,
+    to_gray,
+    verify_corner_markers,
+)
 from .template_matching import match_template_ncc
 from .warping import warp_perspective_bilinear
 
@@ -23,6 +28,7 @@ __all__ = [
     "match_template_ncc",
     "to_gray",
     "detect_markers_and_correct_rotation",
+    "verify_corner_markers",
     "corners_for_angle",
     "process_perspective_pipeline",
     "warp_perspective_sheet",

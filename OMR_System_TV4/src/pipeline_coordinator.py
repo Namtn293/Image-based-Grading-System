@@ -29,7 +29,7 @@ except (ImportError, ValueError):
 
 # Optional dynamic imports (integrating TV1, TV2, and TV3 modules)
 try:
-    from .tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
+    from .tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners, detect_sheet_corner_candidates
 except (ImportError, ValueError):
     try:
         import sys
@@ -37,10 +37,11 @@ except (ImportError, ValueError):
         tv1_dir = str(Path(__file__).resolve().parent.parent.parent / "OMR_System_TV1" / "src")
         if tv1_dir not in sys.path:
             sys.path.insert(0, tv1_dir)
-        from tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners
+        from tv1_preprocessing import rgb_to_gray_scratch, detect_sheet_corners, detect_sheet_corner_candidates
     except ImportError:
         rgb_to_gray_scratch = None
         detect_sheet_corners = None
+        detect_sheet_corner_candidates = None
 
 try:
     from tv2_perspective import (
@@ -50,6 +51,7 @@ try:
         solve_homography_svd,
         warp_perspective_bilinear,
         detect_markers_and_correct_rotation,
+        verify_corner_markers,
         corners_for_angle,
         match_template_ncc,
     )
@@ -62,6 +64,7 @@ except ImportError:
             solve_homography_svd,
             warp_perspective_bilinear,
             detect_markers_and_correct_rotation,
+            verify_corner_markers,
             corners_for_angle,
             match_template_ncc,
         )
@@ -79,6 +82,7 @@ except ImportError:
                 solve_homography_svd,
                 warp_perspective_bilinear,
                 detect_markers_and_correct_rotation,
+                verify_corner_markers,
                 corners_for_angle,
                 match_template_ncc,
             )
@@ -89,6 +93,7 @@ except ImportError:
             solve_homography_svd = None
             warp_perspective_bilinear = None
             detect_markers_and_correct_rotation = None
+            verify_corner_markers = None
             corners_for_angle = None
             match_template_ncc = None
 
@@ -280,6 +285,122 @@ def _rectify_with_orientation(
     return _warp_ordered(ordered_pts, (target_width, target_height)), 0, marker_scores, orientation_warning
 
 
+def _select_verified_corners(
+    gray: np.ndarray,
+    use_scratch: bool = True,
+    min_markers: int = 3,
+    target_width: int = 800,
+    target_height: int = 1000,
+) -> Tuple[bool, Optional[np.ndarray], Optional[str], int, Dict[str, float], List[Tuple[np.ndarray, str, int, Dict[str, float]]]]:
+    """Duyệt lười các bộ 4 góc ứng viên từ TV1 và xác thực bằng Marker 4 góc (TV2).
+
+    Returns:
+        (verified, corners, method, found_count, corner_scores, tried_candidates)
+    """
+    gh, gw = gray.shape[:2]
+    full_frame = np.array([[0, 0], [gw - 1, 0], [gw - 1, gh - 1], [0, gh - 1]], dtype=np.float32)
+
+    if detect_sheet_corner_candidates is not None:
+        cand_iter = detect_sheet_corner_candidates(gray, use_scratch=use_scratch)
+    elif detect_sheet_corners is not None:
+        cand_iter = iter([(detect_sheet_corners(gray, use_scratch=use_scratch), "primary")])
+    else:
+        cand_iter = iter([(_detect_sheet_corners_cv(gray), "opencv_contour")])
+
+    # Nếu chưa nạp được verify_corner_markers (TV2 vắng mặt), chấp nhận ứng viên đầu tiên
+    if verify_corner_markers is None:
+        first_c, first_m = next(cand_iter, (full_frame, "full_frame"))
+        return True, first_c, first_m, 4, {"TL": 1.0, "TR": 1.0, "BR": 1.0, "BL": 1.0}, [(first_c, first_m, 4, {})]
+
+    tried: List[Tuple[np.ndarray, str, int, Dict[str, float]]] = []
+    best_found = -1
+    best_scores: Dict[str, float] = {"TL": -1.0, "TR": -1.0, "BR": -1.0, "BL": -1.0}
+    best_corners: Optional[np.ndarray] = None
+    best_method: Optional[str] = None
+
+    for cand_corners, method in cand_iter:
+        try:
+            if order_corners is not None:
+                ordered_pts, auto_size = order_corners(cand_corners)
+            else:
+                ordered_pts = _order_corners(cand_corners)
+                tl, tr, br, bl = ordered_pts.astype(np.float64)
+                auto_size = (
+                    max(int(round(max(np.hypot(*(tr - tl)), np.hypot(*(br - bl))))), 1),
+                    max(int(round(max(np.hypot(*(bl - tl)), np.hypot(*(br - tr))))), 1),
+                )
+        except ValueError:
+            continue
+
+        if method == "full_frame":
+            # Không cần warp lại khi ứng viên chính là toàn khung ảnh (tối ưu 0ms cho DS-01/03/04/05)
+            verify_img = gray
+        else:
+            same_orient = (auto_size[0] > auto_size[1]) == (target_width > target_height)
+            # Nắn thử ở nửa độ phân giải (400x500 hoặc 500x400) để kiểm tra Marker nhanh gấp 4x
+            vw, vh = (target_width // 2, target_height // 2) if same_orient else (target_height // 2, target_width // 2)
+            if use_scratch and solve_homography_svd is not None and warp_perspective_bilinear is not None and destination_corners is not None:
+                H = solve_homography_svd(ordered_pts, destination_corners((vw, vh)))
+                verify_img = warp_perspective_bilinear(gray, H, (vw, vh))
+            else:
+                dst = np.array([[0, 0], [vw - 1, 0], [vw - 1, vh - 1], [0, vh - 1]], dtype=np.float32)
+                mat = cv2.getPerspectiveTransform(np.asarray(ordered_pts, dtype=np.float32), dst)
+                verify_img = cv2.warpPerspective(gray, mat, (vw, vh), flags=cv2.INTER_LINEAR)
+
+        found_count, c_scores = verify_corner_markers(verify_img, use_scratch=use_scratch)
+        tried.append((ordered_pts, method, found_count, c_scores))
+
+        if found_count > best_found or (
+            found_count == best_found and sum(c_scores.values()) > sum(best_scores.values())
+        ):
+            best_found = found_count
+            best_scores = c_scores
+            best_corners = ordered_pts
+            best_method = method
+
+        if found_count >= min_markers:
+            return True, ordered_pts, method, found_count, c_scores, tried
+
+    return False, best_corners, best_method, max(best_found, 0), best_scores, tried
+
+
+def _annotate_rejected_sheet(
+    image_bgr: np.ndarray,
+    reject_reason: str,
+    marker_count: int,
+    tried_candidates: List[Tuple[np.ndarray, str, int, Dict[str, float]]],
+) -> np.ndarray:
+    """Vẽ ảnh thông báo trả lại phiếu kèm các bộ góc ứng viên đã thử để dễ gỡ lỗi."""
+    img = cv2.cvtColor(image_bgr, cv2.COLOR_GRAY2BGR) if image_bgr.ndim == 2 else image_bgr.copy()
+    h, w = img.shape[:2]
+
+    # Vẽ các bộ góc đã thử (bỏ qua full_frame để không vẽ đè viền ngoài)
+    full_frame = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    for cand_pts, method, cnt, _ in tried_candidates:
+        if method == "full_frame" or np.max(np.abs(cand_pts - full_frame)) <= 5.0:
+            continue
+        pts_int = np.round(cand_pts).astype(np.int32).reshape((-1, 1, 2))
+        cv2.polylines(img, [pts_int], isClosed=True, color=(0, 165, 255), thickness=2, lineType=cv2.LINE_AA)
+
+    banner_h = max(52, int(h * 0.065))
+    cv2.rectangle(img, (0, 0), (w, banner_h), (25, 25, 190), -1)
+    header_txt = f"KHONG CHAM - KHONG NHAN DIEN DUOC 4 GOC PHIEU ({marker_count}/4 Marker)"
+    font_scale = max(0.45, min(0.75, w / 1150.0))
+    cv2.putText(
+        img, header_txt, (16, int(banner_h * 0.68)),
+        cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), 2, cv2.LINE_AA
+    )
+
+    foot_h = max(44, int(h * 0.055))
+    cv2.rectangle(img, (0, h - foot_h), (w, h), (30, 35, 45), -1)
+    foot_txt = "Vui long chup lai: phieu chiem >50% khung hinh, du sang, khong che 4 goc."
+    cv2.putText(
+        img, foot_txt, (16, h - int(foot_h * 0.32)),
+        cv2.FONT_HERSHEY_SIMPLEX, max(0.40, font_scale * 0.8), (220, 230, 240), 1, cv2.LINE_AA
+    )
+    return img
+
+
 def _detect_sheet_corners_cv(image: np.ndarray) -> np.ndarray:
     """Robust sheet boundary corner detection using OpenCV with border-band median & Otsu desk test."""
     h, w = image.shape[:2]
@@ -362,7 +483,7 @@ def extract_candidate_bubbles(
         return []
     h, w = warped_gray.shape[:2]
     y_start = int(0.11 * h) if h >= 200 else 0
-    y_end = int(0.92 * h) if h >= 200 else h
+    y_end = int(0.95 * h) if h >= 200 else h
     roi_gray = warped_gray[y_start:y_end, :]
 
     bubbles = []
@@ -449,12 +570,12 @@ def _resolve_bubble_grid(
             if not placed:
                 rows.append([b])
 
-        valid_rows = [r for r in rows if len(r) >= 4 and 0.14 * h <= np.mean([p[1] for p in r]) <= 0.90 * h]
+        valid_rows = [r for r in rows if len(r) >= 4 and 0.13 * h <= np.mean([p[1] for p in r]) <= 0.94 * h]
         valid_rows.sort(key=lambda r: np.mean([p[1] for p in r]))
         if len(valid_rows) == questions_per_col:
             row_exact_ys = [float(np.mean([p[1] for p in r])) for r in valid_rows]
 
-        q_bubbles = [b for b in inner if 0.14 * h <= b[1] <= 0.90 * h]
+        q_bubbles = [b for b in inner if 0.13 * h <= b[1] <= 0.94 * h]
         active_bubbles = q_bubbles if len(q_bubbles) >= 12 else inner
         y_arr = np.array([b[1] for b in active_bubbles])
         y_p5, y_p95 = np.percentile(y_arr, 5), np.percentile(y_arr, 95)
@@ -525,8 +646,16 @@ def _resolve_bubble_grid(
                 est_col2_x = float(def_col2_x)
 
         # Deviation check: if within tolerance of standard 20-question template on BOTH Y and X, preserve baseline
+        rows_match_template = (
+            row_exact_ys is None
+            or all(
+                abs(row_exact_ys[i] - (def_start_y + (i + 0.5) * def_row_height)) <= 6.0
+                for i in range(questions_per_col)
+            )
+        )
         if (
             total_questions == 20
+            and rows_match_template
             and abs(est_start_y - def_start_y) <= 15
             and abs(est_row_height - def_row_height) <= 6
             and abs(est_col1_x - def_col1_x) <= 12
@@ -602,7 +731,7 @@ def detect_sheet_questions(
             rows.append([b])
 
     # Filter rows that correspond to question rows (have at least 4 bubbles and in question area)
-    q_rows = [r for r in rows if len(r) >= 4 and 0.14 * h <= np.mean([p[1] for p in r]) <= 0.905 * h]
+    q_rows = [r for r in rows if len(r) >= 4 and 0.13 * h <= np.mean([p[1] for p in r]) <= 0.94 * h]
     num_rows = len(q_rows)
     if num_rows == 0:
         return 0
@@ -749,12 +878,71 @@ class OMRPipeline:
             gray = median_filter_scratch(gray, kernel_size=3) if use_scratch_mode else cv2.medianBlur(gray, 3)
         latencies["stage1_preprocess_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        # --- Stage 2: Perspective Detection, Warping, Orientation NCC & Low-Light Enhancement ---
+        # --- Stage 2: Perspective Detection, Corner Marker Verification, Warping & Orientation NCC ---
         t0 = time.perf_counter()
-        if detect_sheet_corners is not None:
-            corners = detect_sheet_corners(gray, use_scratch=use_scratch_mode)
-        else:
-            corners = _detect_sheet_corners_cv(gray)
+        verified, corners, corner_method, marker_found, corner_marker_scores, tried_candidates = _select_verified_corners(
+            gray,
+            use_scratch=use_scratch_mode,
+            min_markers=3,
+            target_width=800,
+            target_height=1000,
+        )
+
+        if not verified or corners is None:
+            latencies["stage2_perspective_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            latencies["stage3_segmentation_ms"] = 0.0
+            latencies["stage4_grading_ms"] = 0.0
+            latencies["total_pipeline_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
+
+            reject_reason = (
+                f"Không nhận diện được 4 góc phiếu (chỉ tìm thấy {marker_found}/4 Marker góc). "
+                "Vui lòng chụp lại: đặt phiếu chiếm > 50% khung hình, đủ sáng, không che 4 góc."
+            )
+            total_q_expected = len(self.grader.answer_key) if self.grader.answer_key else 20
+            rejected_gr = {
+                "student_id": student_id,
+                "status": "REJECTED",
+                "rejected": True,
+                "reject_reason": reject_reason,
+                "total_questions": total_q_expected,
+                "correct_count": 0,
+                "incorrect_count": 0,
+                "blank_count": 0,
+                "multiple_count": 0,
+                "score_10": None,
+                "accuracy_pct": 0.0,
+                "details": [],
+                "erased_questions": [],
+                "warning": reject_reason,
+            }
+            annotated_rej = _annotate_rejected_sheet(img_work, reject_reason, marker_found, tried_candidates)
+            return {
+                "student_id": student_id,
+                "status": "REJECTED",
+                "rejected": True,
+                "reject_reason": reject_reason,
+                "corner_method": None,
+                "corner_marker_count": marker_found,
+                "corner_marker_scores": corner_marker_scores,
+                "tried_candidates": [(c, m, cnt) for c, m, cnt, _ in tried_candidates],
+                "mode": "Scratch (NumPy)" if use_scratch_mode else "OpenCV Baseline",
+                "grading_result": rejected_gr,
+                "corners": corners,
+                "detected_angle": 0,
+                "marker_scores": list(corner_marker_scores.items()),
+                "orientation_warning": None,
+                "warped_gray": gray,
+                "question_grid": {},
+                "bubble_radius": 0,
+                "annotated_image": annotated_rej,
+                "fill_ratios": {},
+                "latencies": latencies,
+                "detected_questions": 0,
+                "warning": reject_reason,
+                "sheet_warning": None,
+                "fallback_warning": None,
+                "erased_questions": {},
+            }
 
         warped_gray, detected_angle, marker_scores, orientation_warning = _rectify_with_orientation(
             gray,
@@ -906,6 +1094,9 @@ class OMRPipeline:
             warning_parts.append(orientation_warning)
         combined_warning = " | ".join(warning_parts) if warning_parts else None
 
+        grading_result["status"] = "GRADED"
+        grading_result["rejected"] = False
+        grading_result["reject_reason"] = None
         if combined_warning:
             grading_result["warning"] = combined_warning
             grading_result["detected_sheet_questions"] = detected_q
@@ -932,6 +1123,12 @@ class OMRPipeline:
 
         return {
             "student_id": student_id,
+            "status": "GRADED",
+            "rejected": False,
+            "reject_reason": None,
+            "corner_method": corner_method,
+            "corner_marker_count": marker_found,
+            "corner_marker_scores": corner_marker_scores,
             "mode": actual_mode,
             "grading_result": grading_result,
             "corners": corners,

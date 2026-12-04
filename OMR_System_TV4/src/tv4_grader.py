@@ -280,11 +280,11 @@ class OMRGrader:
 
         headers1 = [
             "STT", "Mã Sinh Viên", "Điểm Số (Hệ 10)", "Số Câu Đúng",
-            "Số Câu Sai", "Số Câu Bỏ Trống", "Số Câu Phạm Quy", "Tổng Số Câu"
+            "Số Câu Sai", "Số Câu Bỏ Trống", "Số Câu Phạm Quy", "Tổng Số Câu", "Trạng Thái"
         ]
         q_keys = []
         if batch_results:
-            q_keys = sorted({d["question"] for r in batch_results for d in r["details"]})
+            q_keys = sorted({d["question"] for r in batch_results for d in r.get("details", [])})
             for qk in q_keys:
                 headers1.append(f"Q{qk:02d}")
 
@@ -295,20 +295,38 @@ class OMRGrader:
             cell.alignment = align_center
 
         for stt, r in enumerate(batch_results, start=1):
-            row_data = [
-                stt,
-                r.get("student_id", f"SV{stt:03d}"),
-                r.get("score_10", 0.0),
-                r.get("correct_count", 0),
-                r.get("incorrect_count", 0),
-                r.get("blank_count", 0),
-                r.get("multiple_count", 0),
-                r.get("total_questions", len(r.get("details", [])))
-            ]
-            det_dict = {d["question"]: d for d in r["details"]}
-            for qk in q_keys:
-                item = det_dict.get(qk, {"student_ans": "N/A"})
-                row_data.append(item["student_ans"])
+            is_rejected = bool(r.get("rejected") or r.get("status") == "REJECTED" or r.get("score_10") is None)
+            if is_rejected:
+                row_data = [
+                    stt,
+                    r.get("student_id", f"SV{stt:03d}"),
+                    "",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
+                    r.get("total_questions", len(q_keys)),
+                    "Trả lại – không nhận diện được 4 góc",
+                ]
+                for _ in q_keys:
+                    row_data.append("—")
+                det_dict = {}
+            else:
+                row_data = [
+                    stt,
+                    r.get("student_id", f"SV{stt:03d}"),
+                    r.get("score_10", 0.0),
+                    r.get("correct_count", 0),
+                    r.get("incorrect_count", 0),
+                    r.get("blank_count", 0),
+                    r.get("multiple_count", 0),
+                    r.get("total_questions", len(r.get("details", []))),
+                    "Đã chấm",
+                ]
+                det_dict = {d["question"]: d for d in r.get("details", [])}
+                for qk in q_keys:
+                    item = det_dict.get(qk, {"student_ans": "N/A"})
+                    row_data.append(item["student_ans"])
 
             ws1.append(row_data)
             row_idx = ws1.max_row
@@ -317,8 +335,10 @@ class OMRGrader:
                 c = ws1.cell(row=row_idx, column=col_idx)
                 c.border = thin_border
                 c.alignment = align_center
-                if col_idx > 8:
-                    qk = q_keys[col_idx - 9]
+                if is_rejected:
+                    c.fill = fill_wrong
+                elif col_idx > 9:
+                    qk = q_keys[col_idx - 10]
                     status = det_dict.get(qk, {}).get("status", "")
                     if status == "CORRECT":
                         c.fill = fill_correct
@@ -327,18 +347,26 @@ class OMRGrader:
                     elif status in ("BLANK", "MULTIPLE"):
                         c.fill = fill_warn
 
-        if batch_results:
-            scores = [r.get("score_10", 0.0) for r in batch_results]
+        graded_results = [
+            r for r in batch_results
+            if not (r.get("rejected") or r.get("status") == "REJECTED" or r.get("score_10") is None)
+        ]
+        if graded_results:
+            scores = [r.get("score_10", 0.0) for r in graded_results]
             avg_score = round(float(np.mean(scores)), 2)
-            avg_correct = round(float(np.mean([r.get("correct_count", 0) for r in batch_results])), 1)
-            avg_incorrect = round(float(np.mean([r.get("incorrect_count", 0) for r in batch_results])), 1)
-            avg_blank = round(float(np.mean([r.get("blank_count", 0) for r in batch_results])), 1)
-            avg_multiple = round(float(np.mean([r.get("multiple_count", 0) for r in batch_results])), 1)
-            tot_q = batch_results[0].get("total_questions", len(q_keys))
+            avg_correct = round(float(np.mean([r.get("correct_count", 0) for r in graded_results])), 1)
+            avg_incorrect = round(float(np.mean([r.get("incorrect_count", 0) for r in graded_results])), 1)
+            avg_blank = round(float(np.mean([r.get("blank_count", 0) for r in graded_results])), 1)
+            avg_multiple = round(float(np.mean([r.get("multiple_count", 0) for r in graded_results])), 1)
+            tot_q = graded_results[0].get("total_questions", len(q_keys))
 
+            rejected_cnt = len(batch_results) - len(graded_results)
+            status_summary = f"Đã chấm {len(graded_results)}/{len(batch_results)}"
+            if rejected_cnt > 0:
+                status_summary += f" (Trả lại: {rejected_cnt})"
             summary_row1 = [
-                "TB", f"Điểm Trung Bình ({len(batch_results)} SV)", avg_score,
-                avg_correct, avg_incorrect, avg_blank, avg_multiple, tot_q
+                "TB", f"Điểm Trung Bình ({len(graded_results)} SV)", avg_score,
+                avg_correct, avg_incorrect, avg_blank, avg_multiple, tot_q, status_summary
             ]
             for _ in q_keys:
                 summary_row1.append("—")
@@ -374,18 +402,18 @@ class OMRGrader:
             cell.fill = fill_sub_header
             cell.alignment = align_center
 
-        if batch_results:
-            total_students = len(batch_results)
+        if graded_results:
+            total_students = len(graded_results)
             first_det_map = {
                 d["question"]: d["correct_ans"]
-                for r in batch_results
-                for d in r["details"]
+                for r in graded_results
+                for d in r.get("details", [])
             }
             for qk in q_keys:
-                correct = sum(1 for r in batch_results if any(d["question"] == qk and d["is_correct"] for d in r["details"]))
-                wrong = sum(1 for r in batch_results if any(d["question"] == qk and d["status"] == "INCORRECT" for d in r["details"]))
-                blank = sum(1 for r in batch_results if any(d["question"] == qk and d["status"] == "BLANK" for d in r["details"]))
-                mult = sum(1 for r in batch_results if any(d["question"] == qk and d["status"] == "MULTIPLE" for d in r["details"]))
+                correct = sum(1 for r in graded_results if any(d["question"] == qk and d["is_correct"] for d in r.get("details", [])))
+                wrong = sum(1 for r in graded_results if any(d["question"] == qk and d["status"] == "INCORRECT" for d in r.get("details", [])))
+                blank = sum(1 for r in graded_results if any(d["question"] == qk and d["status"] == "BLANK" for d in r.get("details", [])))
+                mult = sum(1 for r in graded_results if any(d["question"] == qk and d["status"] == "MULTIPLE" for d in r.get("details", [])))
 
                 acc_rate = round((correct / max(total_students, 1)) * 100.0, 1)
                 err_rate = round(100.0 - acc_rate, 1)
@@ -402,7 +430,7 @@ class OMRGrader:
                     c.alignment = align_center
 
             if q_keys:
-                all_cor = [sum(1 for r in batch_results if any(d["question"] == qk and d["is_correct"] for d in r["details"])) for qk in q_keys]
+                all_cor = [sum(1 for r in graded_results if any(d["question"] == qk and d["is_correct"] for d in r.get("details", []))) for qk in q_keys]
                 all_acc = [round((c / max(total_students, 1)) * 100.0, 1) for c in all_cor]
                 avg_acc = round(float(np.mean(all_acc)), 1)
                 sum_row2 = [

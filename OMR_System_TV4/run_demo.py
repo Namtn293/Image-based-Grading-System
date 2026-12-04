@@ -148,14 +148,16 @@ def main():
 
         gt_path = fpath.replace(".png", "_gt.csv")
         acc_str = "N/A"
-        if os.path.exists(gt_path):
+        is_rej = bool(res.get("rejected") or gr.get("score_10") is None)
+        if not is_rej and os.path.exists(gt_path):
             df_gt = pd.read_csv(gt_path)
             gt_map = dict(zip(df_gt.iloc[:, 0].astype(int), df_gt.iloc[:, 1].astype(str).str.strip()))
             pred_map = {d["question"]: d["student_ans"] for d in gr["details"]}
             acc_str = f"{calculate_mark_accuracy(pred_map, gt_map):.1f}%"
 
+        score_str = "REJECT" if is_rej else f"{gr['score_10']:6.1f}"
         print(
-            f"{fname:38s} | {sid:10s} | {gr['score_10']:6.1f} | {acc_str:9s} | "
+            f"{fname:38s} | {sid:10s} | {score_str:>6s} | {acc_str:9s} | "
             f"{res['detected_angle']:5d} d | {res['latencies']['total_pipeline_ms']:10.2f}"
         )
 

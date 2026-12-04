@@ -32,6 +32,7 @@ try:
         solve_homography_svd,
         warp_perspective_bilinear,
         detect_markers_and_correct_rotation,
+        verify_corner_markers,
         corners_for_angle,
     )
 except ImportError:
@@ -40,6 +41,7 @@ except ImportError:
     solve_homography_svd = None
     warp_perspective_bilinear = None
     detect_markers_and_correct_rotation = None
+    verify_corner_markers = None
     corners_for_angle = None
 
 try:
@@ -436,10 +438,45 @@ def render_tab2(
                     t0 = time.perf_counter()
                     gray = _to_gray_for_mode(m2_work, use_scratch=use_scratch)
 
-                    if detect_sheet_corners is not None:
-                        src_corners = detect_sheet_corners(gray, use_scratch=use_scratch)
+                    if m2_is_csv:
+                        if detect_sheet_corners is not None:
+                            src_corners = detect_sheet_corners(gray, use_scratch=use_scratch)
+                        else:
+                            src_corners = _detect_sheet_corners_cv(gray)
+                        verified_ok = True
+                        corner_marker_count = 4
+                        corner_marker_scores = {}
                     else:
-                        src_corners = _detect_sheet_corners_cv(gray)
+                        from src.pipeline_coordinator import _select_verified_corners
+                        verified_ok, src_corners, _, corner_marker_count, corner_marker_scores, _ = _select_verified_corners(
+                            gray,
+                            use_scratch=use_scratch,
+                            min_markers=3,
+                            target_width=w_tgt,
+                            target_height=h_tgt,
+                        )
+                        if not verified_ok or src_corners is None:
+                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                            st.session_state.tab2_m2_result = {
+                                "rejected": True,
+                                "reject_reason": (
+                                    f"Không nhận diện được 4 góc phiếu (chỉ tìm thấy {corner_marker_count}/4 Marker góc). "
+                                    "Hệ thống dừng ở Bước 2."
+                                ),
+                                "vis_src": m2_work.copy() if m2_work.ndim == 3 else cv2.cvtColor(m2_work, cv2.COLOR_GRAY2BGR),
+                                "warped": gray,
+                                "H_mat": None,
+                                "src_corners": src_corners,
+                                "detected_angle": 0,
+                                "marker_scores": list(corner_marker_scores.items()),
+                                "ncc_warning": None,
+                                "mode": "Scratch (NumPy)" if use_scratch else "OpenCV Baseline",
+                                "elapsed_ms": elapsed_ms,
+                                "out_size": (gray.shape[1], gray.shape[0]),
+                                "is_csv": m2_is_csv,
+                                "source_name": m2_src_name,
+                            }
+                            src_corners = None
 
                     warped_out = None
                     H_mat = None
@@ -449,71 +486,72 @@ def render_tab2(
                     ncc_warning = None
                     used_core = "Scratch (NumPy)" if use_scratch else "OpenCV Baseline"
 
-                    try:
-                        if order_corners is not None:
-                            ordered_src, auto_size = order_corners(src_corners)
-                        else:
-                            ordered_src = src_corners.astype(np.float32)
-                            tl, tr, br, bl = ordered_src.astype(np.float64)
-                            w_est = max(int(round(max(np.hypot(*(tr - tl)), np.hypot(*(br - bl))))), 1)
-                            h_est = max(int(round(max(np.hypot(*(bl - tl)), np.hypot(*(br - tr))))), 1)
-                            auto_size = (w_est, h_est)
-
-                        final_src = ordered_src
-                        if enable_ncc and min(gray.shape[:2]) >= 30:
-                            same_orient = (auto_size[0] > auto_size[1]) == (800 > 1000)
-                            preview_size = (800, 1000) if same_orient else (1000, 800)
-                            if use_scratch and solve_homography_svd is not None and warp_perspective_bilinear is not None and destination_corners is not None:
-                                H_prev = solve_homography_svd(ordered_src, destination_corners(preview_size))
-                                preview_gray = warp_perspective_bilinear(gray, H_prev, preview_size)
+                    if src_corners is not None:
+                        try:
+                            if order_corners is not None:
+                                ordered_src, auto_size = order_corners(src_corners)
                             else:
-                                pw, ph = preview_size
-                                dst_prev = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
-                                M_prev = cv2.getPerspectiveTransform(ordered_src.astype(np.float32), dst_prev)
-                                preview_gray = cv2.warpPerspective(gray, M_prev, (pw, ph), flags=cv2.INTER_LINEAR)
+                                ordered_src = src_corners.astype(np.float32)
+                                tl, tr, br, bl = ordered_src.astype(np.float64)
+                                w_est = max(int(round(max(np.hypot(*(tr - tl)), np.hypot(*(br - bl))))), 1)
+                                h_est = max(int(round(max(np.hypot(*(bl - tl)), np.hypot(*(br - tr))))), 1)
+                                auto_size = (w_est, h_est)
 
-                            anchor_tmpl = create_anchor_marker_template(30)
-                            if use_scratch and detect_markers_and_correct_rotation is not None:
-                                _, detected_angle, marker_scores = detect_markers_and_correct_rotation(preview_gray, anchor_tmpl)
-                            else:
-                                detected_angle, marker_scores = _detect_orientation_cv(preview_gray, anchor_tmpl)
-
-                            sorted_sc = sorted((s for _, s in marker_scores), reverse=True)
-                            top1 = sorted_sc[0] if len(sorted_sc) >= 1 else -1.0
-                            top2 = sorted_sc[1] if len(sorted_sc) >= 2 else -1.0
-                            margin = top1 - top2
-                            if top1 < 0.72 or margin < 0.15:
-                                detected_angle = 0
-                                ncc_warning = (
-                                    f"Cảnh báo định hướng NCC: Không phát hiện chắc chắn Anchor Marker "
-                                    f"(top1={top1:.2f}, margin={margin:.2f}). Hệ thống giữ nguyên góc 0° mặc định."
-                                )
-
-                            if detected_angle != 0:
-                                if corners_for_angle is not None:
-                                    final_src = corners_for_angle(ordered_src, detected_angle)
+                            final_src = ordered_src
+                            if enable_ncc and min(gray.shape[:2]) >= 30:
+                                same_orient = (auto_size[0] > auto_size[1]) == (800 > 1000)
+                                preview_size = (800, 1000) if same_orient else (1000, 800)
+                                if use_scratch and solve_homography_svd is not None and warp_perspective_bilinear is not None and destination_corners is not None:
+                                    H_prev = solve_homography_svd(ordered_src, destination_corners(preview_size))
+                                    preview_gray = warp_perspective_bilinear(gray, H_prev, preview_size)
                                 else:
-                                    final_src = np.roll(ordered_src, -(detected_angle // 90), axis=0)
-                        elif enable_ncc and min(gray.shape[:2]) < 30:
-                            ncc_warning = "Ma trận đầu vào nhỏ hơn 30x30 nên bỏ qua bước so khớp Anchor NCC."
+                                    pw, ph = preview_size
+                                    dst_prev = np.array([[0, 0], [pw - 1, 0], [pw - 1, ph - 1], [0, ph - 1]], dtype=np.float32)
+                                    M_prev = cv2.getPerspectiveTransform(ordered_src.astype(np.float32), dst_prev)
+                                    preview_gray = cv2.warpPerspective(gray, M_prev, (pw, ph), flags=cv2.INTER_LINEAR)
 
-                        dst_corners = np.array([
-                            [0, 0],
-                            [w_tgt - 1, 0],
-                            [w_tgt - 1, h_tgt - 1],
-                            [0, h_tgt - 1]
-                        ], dtype=np.float32)
+                                anchor_tmpl = create_anchor_marker_template(30)
+                                if use_scratch and detect_markers_and_correct_rotation is not None:
+                                    _, detected_angle, marker_scores = detect_markers_and_correct_rotation(preview_gray, anchor_tmpl)
+                                else:
+                                    detected_angle, marker_scores = _detect_orientation_cv(preview_gray, anchor_tmpl)
 
-                        if use_scratch and solve_homography_svd is not None and warp_perspective_bilinear is not None:
-                            dst_for_svd = destination_corners((w_tgt, h_tgt)) if destination_corners is not None else dst_corners
-                            H_mat = solve_homography_svd(final_src, dst_for_svd)
-                            warped_out = warp_perspective_bilinear(m2_work, H_mat, (w_tgt, h_tgt))
-                        else:
-                            H_mat = cv2.getPerspectiveTransform(final_src.astype(np.float32), dst_corners)
-                            warped_out = cv2.warpPerspective(m2_work, H_mat, (w_tgt, h_tgt), flags=cv2.INTER_LINEAR)
-                    except ValueError as exc:
-                        st.error(f"Không thể nắn phẳng phối cảnh: {exc}")
-                        st.session_state.tab2_m2_result = None
+                                sorted_sc = sorted((s for _, s in marker_scores), reverse=True)
+                                top1 = sorted_sc[0] if len(sorted_sc) >= 1 else -1.0
+                                top2 = sorted_sc[1] if len(sorted_sc) >= 2 else -1.0
+                                margin = top1 - top2
+                                if top1 < 0.72 or margin < 0.15:
+                                    detected_angle = 0
+                                    ncc_warning = (
+                                        f"Cảnh báo định hướng NCC: Không phát hiện chắc chắn Anchor Marker "
+                                        f"(top1={top1:.2f}, margin={margin:.2f}). Hệ thống giữ nguyên góc 0° mặc định."
+                                    )
+
+                                if detected_angle != 0:
+                                    if corners_for_angle is not None:
+                                        final_src = corners_for_angle(ordered_src, detected_angle)
+                                    else:
+                                        final_src = np.roll(ordered_src, -(detected_angle // 90), axis=0)
+                            elif enable_ncc and min(gray.shape[:2]) < 30:
+                                ncc_warning = "Ma trận đầu vào nhỏ hơn 30x30 nên bỏ qua bước so khớp Anchor NCC."
+
+                            dst_corners = np.array([
+                                [0, 0],
+                                [w_tgt - 1, 0],
+                                [w_tgt - 1, h_tgt - 1],
+                                [0, h_tgt - 1]
+                            ], dtype=np.float32)
+
+                            if use_scratch and solve_homography_svd is not None and warp_perspective_bilinear is not None:
+                                dst_for_svd = destination_corners((w_tgt, h_tgt)) if destination_corners is not None else dst_corners
+                                H_mat = solve_homography_svd(final_src, dst_for_svd)
+                                warped_out = warp_perspective_bilinear(m2_work, H_mat, (w_tgt, h_tgt))
+                            else:
+                                H_mat = cv2.getPerspectiveTransform(final_src.astype(np.float32), dst_corners)
+                                warped_out = cv2.warpPerspective(m2_work, H_mat, (w_tgt, h_tgt), flags=cv2.INTER_LINEAR)
+                        except ValueError as exc:
+                            st.error(f"Không thể nắn phẳng phối cảnh: {exc}")
+                            st.session_state.tab2_m2_result = None
 
                     if warped_out is not None and H_mat is not None and final_src is not None:
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -546,35 +584,39 @@ def render_tab2(
                     st.divider()
                     mc1, mc2 = st.columns(2)
                     mc1.metric("Thời gian thực thi", f"{r2['elapsed_ms']:.2f} ms")
-                    mc2.metric("Góc xoay NCC phát hiện", f"{r2.get('detected_angle', 0)}°")
-                    st.markdown("###### Ma Trận Homography $\\mathbf{H}_{3 \\times 3}$:")
-                    h_df = pd.DataFrame(r2["H_mat"], columns=["h_x", "h_y", "h_w"], index=["row 1", "row 2", "row 3"])
-                    st.dataframe(h_df.style.format("{:.5f}"), use_container_width=True)
-                    _csv_download_button(
-                        r2["warped"],
-                        filename=f"ket_qua_b2_{os.path.splitext(r2.get('source_name', 'nan_phang'))[0]}.csv",
-                        key="dl_csv_tv2",
-                    )
-                    ok_png, png_buf = cv2.imencode(".png", r2["warped"])
-                    if ok_png:
-                        st.download_button(
-                            label="Tải Ảnh Đã Nắn Phẳng (.png)",
-                            data=png_buf.tobytes(),
-                            file_name="anh_nan_phang.png",
-                            mime="image/png",
-                            use_container_width=True,
-                            key="dl_btn_tv2"
+                    mc2.metric("Góc xoay NCC phát hiện", "Trả lại" if r2.get("rejected") else f"{r2.get('detected_angle', 0)}°")
+                    if not r2.get("rejected") and r2.get("H_mat") is not None:
+                        st.markdown("###### Ma Trận Homography $\\mathbf{H}_{3 \\times 3}$:")
+                        h_df = pd.DataFrame(r2["H_mat"], columns=["h_x", "h_y", "h_w"], index=["row 1", "row 2", "row 3"])
+                        st.dataframe(h_df.style.format("{:.5f}"), use_container_width=True)
+                        _csv_download_button(
+                            r2["warped"],
+                            filename=f"ket_qua_b2_{os.path.splitext(r2.get('source_name', 'nan_phang'))[0]}.csv",
+                            key="dl_csv_tv2",
                         )
+                        ok_png, png_buf = cv2.imencode(".png", r2["warped"])
+                        if ok_png:
+                            st.download_button(
+                                label="Tải Ảnh Đã Nắn Phẳng (.png)",
+                                data=png_buf.tobytes(),
+                                file_name="anh_nan_phang.png",
+                                mime="image/png",
+                                use_container_width=True,
+                                key="dl_btn_tv2"
+                            )
 
         with m2_col_view:
             with st.container(border=True):
                 st.markdown("##### Không Gian Trực Quan & So Sánh Phối Cảnh")
                 if st.session_state.tab2_m2_result is not None:
                     r2 = st.session_state.tab2_m2_result
-                    st.success(
-                        f"Đã giải hệ Homography ({r2.get('mode', '')}) & nắn thẳng bài thi trong {r2['elapsed_ms']:.2f} ms "
-                        f"(Góc NCC phát hiện: {r2.get('detected_angle', 0)}°)."
-                    )
+                    if r2.get("rejected"):
+                        st.error(r2.get("reject_reason", "Không nhận diện được 4 góc phiếu."))
+                    else:
+                        st.success(
+                            f"Đã giải hệ Homography ({r2.get('mode', '')}) & nắn thẳng bài thi trong {r2['elapsed_ms']:.2f} ms "
+                            f"(Góc NCC phát hiện: {r2.get('detected_angle', 0)}°)."
+                        )
                     if r2.get("ncc_warning"):
                         st.warning(r2["ncc_warning"])
                     c1, c2 = st.columns(2)
